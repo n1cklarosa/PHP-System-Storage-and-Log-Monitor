@@ -1,0 +1,37 @@
+{
+  "drives": [
+    {
+      "path": "/"
+      "threshold": 20,
+      "alert_emails": [
+        "nick@nicklarosa.net"
+      ]
+    }
+  ],
+  "logs": [
+    {
+      "name": "application",
+      "path": "/var/log/app.log",
+      "check_errors": "php",
+      "error_level": "ERROR",
+      "alert_emails": [
+        "email@email.net"
+      ]
+    },
+    {
+      "name": "system",
+      "path": "/var/log/sys.log",
+      "check_errors": "python",
+      "error_level": "WARNING",
+      "alert_emails": [
+        "email@email.net"
+      ]
+    },
+    {
+      "name": "access",
+      "path": "/var/log/access.log",
+      "check_errors": null,
+      "alert_emails": []
+    }
+  ]
+}
