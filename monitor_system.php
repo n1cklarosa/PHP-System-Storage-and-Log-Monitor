@@ -79,6 +79,112 @@ function clearLogFile($filePath)
     }
 }
 
+// Function to process a single log file
+function processLogFile($log, $filePath, $s3Client, $emailService, $logger, $isVerbose, $serverSlug, $serverNameNoSpaces)
+{
+    global $isVerbose as $globalVerbose;
+
+    // Helper for verbose echo within this function
+    $verboseEcho = function($message) use ($isVerbose) {
+        if ($isVerbose) {
+            echo date('Y-m-d H:i:s') . ' - ' . $message . PHP_EOL;
+        }
+    };
+
+    try {
+        $verboseEcho("Processing file: {$filePath}");
+
+        // Upload to S3
+        $timestamp = date('Ymd_His');
+        $fileBasename = basename($filePath);
+        $s3Key = $_ENV['AWS_S3_PATH'] . "/{$serverSlug}/{$log['name']}_{$fileBasename}_{$serverNameNoSpaces}_{$timestamp}.log";
+
+        $verboseEcho("Uploading {$filePath} to S3 as {$s3Key}");
+        $result = $s3Client->putObject([
+            'Bucket' => $_ENV['AWS_S3_BUCKET'],
+            'Key'    => $s3Key,
+            'SourceFile' => $filePath,
+            'ACL'    => 'private',
+        ]);
+
+        $logger->info("Uploaded {$filePath} to S3: {$s3Key}");
+        $verboseEcho("Upload successful");
+
+        // Generate temporary download link if verbose
+        if ($isVerbose) {
+            try {
+                $cmd = $s3Client->getCommand('GetObject', [
+                    'Bucket' => $_ENV['AWS_S3_BUCKET'],
+                    'Key'    => $s3Key,
+                ]);
+                $request = $s3Client->createPresignedRequest($cmd, '+30 minutes');
+                $presignedUrl = (string)$request->getUri();
+                $verboseEcho("Temporary download link (expires in 30 minutes): {$presignedUrl}");
+            } catch (Exception $e) {
+                $errorMsg = "Failed to generate presigned URL for {$s3Key}: " . $e->getMessage();
+                $logger->error($errorMsg);
+                $verboseEcho($errorMsg);
+            }
+        }
+
+        // Check for errors if specified
+        if (!empty($log['check_errors'])) {
+            $errorLevel = !empty($log['error_level']) && in_array(strtoupper($log['error_level']), ['ERROR', 'WARNING'])
+                ? strtoupper($log['error_level'])
+                : 'WARNING';
+            $verboseEcho("Checking {$log['name']} for errors (language: {$log['check_errors']}, error level: {$errorLevel})");
+            $errors = checkLogForErrors($filePath, $log['check_errors'], $errorLevel);
+
+            if (!empty($errors)) {
+                $errorCount = count($errors);
+                $message = "Errors found in {$log['name']} log ({$fileBasename}):\n";
+                $message .= "Total errors: {$errorCount}\n\n";
+                $message .= "First 10 errors:\n";
+                $message .= implode("\n", array_slice($errors, 0, 10));
+
+                $verboseEcho("Found {$errorCount} errors, sending alert to " . implode(', ', $log['alert_emails']));
+                try {
+                    $emailService->sendEmail(
+                        $log['alert_emails'],
+                        "Error Alert: {$log['name']} Log",
+                        $message
+                    );
+                    $logger->info("Error alert sent for {$log['name']} ({$fileBasename}) with {$errorCount} errors");
+                    $verboseEcho("Error alert sent successfully");
+                } catch (Exception $e) {
+                    $errorMsg = "Failed to send error alert for {$log['name']}: " . $e->getMessage();
+                    $logger->error($errorMsg);
+                    $verboseEcho($errorMsg);
+                }
+            } else {
+                $verboseEcho("No errors found in {$log['name']} ({$fileBasename})");
+            }
+        }
+
+        // Clear the log file while preserving ownership and permissions (if enabled)
+        $clearAfterUpload = isset($log['clear_after_upload']) ? $log['clear_after_upload'] : true;
+        if ($clearAfterUpload) {
+            $verboseEcho("Clearing log file: {$filePath}");
+            try {
+                clearLogFile($filePath);
+                $logger->info("Cleared log file: {$filePath}");
+                $verboseEcho("Log file cleared successfully");
+            } catch (Exception $e) {
+                $errorMsg = "Error clearing log file {$filePath}: " . $e->getMessage();
+                $logger->error($errorMsg);
+                $verboseEcho($errorMsg);
+            }
+        } else {
+            $verboseEcho("Skipping log file clear (clear_after_upload is false)");
+            $logger->info("Skipped clearing log file: {$filePath}");
+        }
+    } catch (Exception $e) {
+        $errorMsg = "Error processing log file {$filePath}: " . $e->getMessage();
+        $logger->error($errorMsg);
+        $verboseEcho($errorMsg);
+    }
+}
+
 try {
     verboseEcho('Starting system monitor script');
 
@@ -190,91 +296,32 @@ try {
     verboseEcho('Processing logs');
     foreach ($config['logs'] as $log) {
         try {
-            verboseEcho("Checking log: {$log['name']} ({$log['path']})");
-            if (!file_exists($log['path'])) {
-                $warning = "Log file not found: {$log['path']}";
-                $logger->warning($warning);
-                verboseEcho($warning);
-                continue;
-            }
-
-            // Upload to S3
-            $timestamp = date('Ymd_His');
-            $s3Key = $_ENV['AWS_S3_PATH'] . "/{$serverSlug}/{$log['name']}_{$serverNameNoSpaces}_{$timestamp}.log";
-
-            verboseEcho("Uploading {$log['path']} to S3 as {$s3Key}");
-            $result = $s3Client->putObject([
-                'Bucket' => $_ENV['AWS_S3_BUCKET'],
-                'Key'    => $s3Key,
-                'SourceFile' => $log['path'],
-                'ACL'    => 'private',
-            ]);
-
-            $logger->info("Uploaded {$log['path']} to S3: {$s3Key}");
-            verboseEcho("Upload successful");
-
-            // Generate temporary download link if verbose
-            if ($isVerbose) {
-                try {
-                    $cmd = $s3Client->getCommand('GetObject', [
-                        'Bucket' => $_ENV['AWS_S3_BUCKET'],
-                        'Key'    => $s3Key,
-                    ]);
-                    $request = $s3Client->createPresignedRequest($cmd, '+30 minutes');
-                    $presignedUrl = (string)$request->getUri();
-                    verboseEcho("Temporary download link (expires in 30 minutes): {$presignedUrl}");
-                } catch (Exception $e) {
-                    $errorMsg = "Failed to generate presigned URL for {$s3Key}: " . $e->getMessage();
-                    $logger->error($errorMsg);
-                    verboseEcho($errorMsg);
+            // Check if path contains wildcard pattern
+            if (strpos($log['path'], '*') !== false) {
+                // Use glob to find matching files
+                $matchedFiles = glob($log['path']);
+                if (empty($matchedFiles)) {
+                    $warning = "No log files found matching pattern: {$log['path']}";
+                    $logger->warning($warning);
+                    verboseEcho($warning);
+                    continue;
                 }
-            }
+                verboseEcho("Found " . count($matchedFiles) . " files matching pattern: {$log['path']}");
 
-            // Check for errors if specified
-            if (!empty($log['check_errors'])) {
-                $errorLevel = !empty($log['error_level']) && in_array(strtoupper($log['error_level']), ['ERROR', 'WARNING'])
-                    ? strtoupper($log['error_level'])
-                    : 'WARNING';
-                verboseEcho("Checking {$log['name']} for errors (language: {$log['check_errors']}, error level: {$errorLevel})");
-                $errors = checkLogForErrors($log['path'], $log['check_errors'], $errorLevel);
-
-                if (!empty($errors)) {
-                    $errorCount = count($errors);
-                    $message = "Errors found in {$log['name']} log:\n";
-                    $message .= "Total errors: {$errorCount}\n\n";
-                    $message .= "First 10 errors:\n";
-                    $message .= implode("\n", array_slice($errors, 0, 10));
-
-                    verboseEcho("Found {$errorCount} errors, sending alert to " . implode(', ', $log['alert_emails']));
-                    try {
-                        $emailService->sendEmail(
-                            $log['alert_emails'],
-                            "Error Alert: {$log['name']} Log",
-                            $message
-                        );
-                        $logger->info("Error alert sent for {$log['name']} with {$errorCount} errors");
-                        verboseEcho("Error alert sent successfully");
-                    } catch (Exception $e) {
-                        $errorMsg = "Failed to send error alert for {$log['name']}: " . $e->getMessage();
-                        $logger->error($errorMsg);
-                        verboseEcho($errorMsg);
-                        // Continue processing other logs
-                    }
-                } else {
-                    verboseEcho("No errors found in {$log['name']}");
+                // Process each matched file
+                foreach ($matchedFiles as $filePath) {
+                    processLogFile($log, $filePath, $s3Client, $emailService, $logger, $isVerbose, $serverSlug, $serverNameNoSpaces);
                 }
-            }
-
-            // Clear the log file while preserving ownership and permissions
-            verboseEcho("Clearing log file: {$log['path']}");
-            try {
-                clearLogFile($log['path']);
-                $logger->info("Cleared log file: {$log['path']}");
-                verboseEcho("Log file cleared successfully");
-            } catch (Exception $e) {
-                $errorMsg = "Error clearing log file {$log['path']}: " . $e->getMessage();
-                $logger->error($errorMsg);
-                verboseEcho($errorMsg);
+            } else {
+                // Single file processing
+                verboseEcho("Checking log: {$log['name']} ({$log['path']})");
+                if (!file_exists($log['path'])) {
+                    $warning = "Log file not found: {$log['path']}";
+                    $logger->warning($warning);
+                    verboseEcho($warning);
+                    continue;
+                }
+                processLogFile($log, $log['path'], $s3Client, $emailService, $logger, $isVerbose, $serverSlug, $serverNameNoSpaces);
             }
         } catch (Exception $e) {
             $errorMsg = "Error processing log {$log['name']}: " . $e->getMessage();
@@ -334,6 +381,14 @@ function checkLogForErrors($filePath, $language, $errorLevel = 'WARNING')
         'icecast' => [
             'ERROR' => '/\[ERROR\]/i',
             'WARNING' => '/\[ERROR|\[WARN\]/i'
+        ],
+        'woocommerce' => [
+            'ERROR' => '/CRITICAL/i',
+            'WARNING' => '/(CRITICAL|ERROR|WARNING)/i'
+        ],
+        'laravel' => [
+            'ERROR' => '/production\.ERROR/i',
+            'WARNING' => '/(production\.ERROR|production\.WARNING)/i'
         ]
     ];
 
