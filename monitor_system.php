@@ -67,24 +67,17 @@ function clearLogFile($filePath)
         throw new Exception("Failed to clear log file: {$filePath}");
     }
 
-    // Restore original ownership and permissions if changed
-    if (!chown($filePath, $owner)) {
-        throw new Exception("Failed to restore owner for {$filePath}");
-    }
-    if (!chgrp($filePath, $group)) {
-        throw new Exception("Failed to restore group for {$filePath}");
-    }
-    if (!chmod($filePath, $perms)) {
-        throw new Exception("Failed to restore permissions for {$filePath}");
-    }
+    // Best-effort restore of ownership/permissions — file_put_contents on an existing file
+    // preserves these automatically, so failures here are non-fatal
+    @chown($filePath, $owner);
+    @chgrp($filePath, $group);
+    @chmod($filePath, $perms);
 }
 
-// Function to process a single log file
-function processLogFile($log, $filePath, $s3Client, $emailService, $logger, $isVerbose, $serverSlug, $serverNameNoSpaces)
+// Process a single log file. Returns a finding array (or null) for the
+// consolidated end-of-run email — does not send any email itself.
+function processLogFile($log, $filePath, $s3Client, $logger, $isVerbose, $serverSlug, $serverNameNoSpaces)
 {
-    global $isVerbose as $globalVerbose;
-
-    // Helper for verbose echo within this function
     $verboseEcho = function($message) use ($isVerbose) {
         if ($isVerbose) {
             echo date('Y-m-d H:i:s') . ' - ' . $message . PHP_EOL;
@@ -94,40 +87,56 @@ function processLogFile($log, $filePath, $s3Client, $emailService, $logger, $isV
     try {
         $verboseEcho("Processing file: {$filePath}");
 
-        // Upload to S3
         $timestamp = date('Ymd_His');
         $fileBasename = basename($filePath);
         $s3Key = $_ENV['AWS_S3_PATH'] . "/{$serverSlug}/{$log['name']}_{$fileBasename}_{$serverNameNoSpaces}_{$timestamp}.log";
 
         $verboseEcho("Uploading {$filePath} to S3 as {$s3Key}");
-        $result = $s3Client->putObject([
-            'Bucket' => $_ENV['AWS_S3_BUCKET'],
-            'Key'    => $s3Key,
-            'SourceFile' => $filePath,
-            'ACL'    => 'private',
-        ]);
+        try {
+            $s3Client->putObject([
+                'Bucket' => $_ENV['AWS_S3_BUCKET'],
+                'Key'    => $s3Key,
+                'SourceFile' => $filePath,
+                'ACL'    => 'private',
+            ]);
+        } catch (Exception $s3Ex) {
+            $s3ErrorMsg = "S3 upload failed for {$log['name']} ({$filePath}): " . $s3Ex->getMessage();
+            $logger->error($s3ErrorMsg);
+            $verboseEcho($s3ErrorMsg);
+            // Return finding for consolidated report; preserve local file (no clear).
+            return [
+                'type'         => 's3_failure',
+                'log_name'     => $log['name'],
+                'file_path'    => $filePath,
+                'error'        => $s3Ex->getMessage(),
+                'alert_emails' => $log['alert_emails'] ?? [],
+            ];
+        }
 
         $logger->info("Uploaded {$filePath} to S3: {$s3Key}");
         $verboseEcho("Upload successful");
 
-        // Generate temporary download link if verbose
-        if ($isVerbose) {
-            try {
-                $cmd = $s3Client->getCommand('GetObject', [
-                    'Bucket' => $_ENV['AWS_S3_BUCKET'],
-                    'Key'    => $s3Key,
-                ]);
-                $request = $s3Client->createPresignedRequest($cmd, '+30 minutes');
-                $presignedUrl = (string)$request->getUri();
-                $verboseEcho("Temporary download link (expires in 30 minutes): {$presignedUrl}");
-            } catch (Exception $e) {
-                $errorMsg = "Failed to generate presigned URL for {$s3Key}: " . $e->getMessage();
-                $logger->error($errorMsg);
-                $verboseEcho($errorMsg);
-            }
+        // 7-day pre-signed download link (max allowed for SigV4 with IAM keys)
+        $presignedUrl = null;
+        try {
+            $cmd = $s3Client->getCommand('GetObject', [
+                'Bucket' => $_ENV['AWS_S3_BUCKET'],
+                'Key'    => $s3Key,
+            ]);
+            $request = $s3Client->createPresignedRequest($cmd, '+7 days');
+            $presignedUrl = (string)$request->getUri();
+        } catch (Exception $e) {
+            $errorMsg = "Failed to generate presigned URL for {$s3Key}: " . $e->getMessage();
+            $logger->error($errorMsg);
+            $verboseEcho($errorMsg);
         }
 
-        // Check for errors if specified
+        if ($isVerbose && $presignedUrl) {
+            $verboseEcho("Download link (valid for 7 days): {$presignedUrl}");
+        }
+
+        $finding = null;
+
         if (!empty($log['check_errors'])) {
             $errorLevel = !empty($log['error_level']) && in_array(strtoupper($log['error_level']), ['ERROR', 'WARNING'])
                 ? strtoupper($log['error_level'])
@@ -137,31 +146,24 @@ function processLogFile($log, $filePath, $s3Client, $emailService, $logger, $isV
 
             if (!empty($errors)) {
                 $errorCount = count($errors);
-                $message = "Errors found in {$log['name']} log ({$fileBasename}):\n";
-                $message .= "Total errors: {$errorCount}\n\n";
-                $message .= "First 10 errors:\n";
-                $message .= implode("\n", array_slice($errors, 0, 10));
-
-                $verboseEcho("Found {$errorCount} errors, sending alert to " . implode(', ', $log['alert_emails']));
-                try {
-                    $emailService->sendEmail(
-                        $log['alert_emails'],
-                        "Error Alert: {$log['name']} Log",
-                        $message
-                    );
-                    $logger->info("Error alert sent for {$log['name']} ({$fileBasename}) with {$errorCount} errors");
-                    $verboseEcho("Error alert sent successfully");
-                } catch (Exception $e) {
-                    $errorMsg = "Failed to send error alert for {$log['name']}: " . $e->getMessage();
-                    $logger->error($errorMsg);
-                    $verboseEcho($errorMsg);
-                }
+                $verboseEcho("Found {$errorCount} errors in {$log['name']} ({$fileBasename})");
+                $logger->info("Found {$errorCount} errors in {$log['name']} ({$fileBasename})");
+                $finding = [
+                    'type'          => 'errors',
+                    'log_name'      => $log['name'],
+                    'file_basename' => $fileBasename,
+                    'file_path'     => $filePath,
+                    'error_count'   => $errorCount,
+                    'error_sample'  => array_slice($errors, 0, 10),
+                    'presigned_url' => $presignedUrl,
+                    'alert_emails'  => $log['alert_emails'] ?? [],
+                ];
             } else {
                 $verboseEcho("No errors found in {$log['name']} ({$fileBasename})");
             }
         }
 
-        // Clear the log file while preserving ownership and permissions (if enabled)
+        // Clear after upload (preserves ownership/permissions via inode reuse)
         $clearAfterUpload = isset($log['clear_after_upload']) ? $log['clear_after_upload'] : true;
         if ($clearAfterUpload) {
             $verboseEcho("Clearing log file: {$filePath}");
@@ -178,16 +180,130 @@ function processLogFile($log, $filePath, $s3Client, $emailService, $logger, $isV
             $verboseEcho("Skipping log file clear (clear_after_upload is false)");
             $logger->info("Skipped clearing log file: {$filePath}");
         }
+
+        return $finding;
     } catch (Exception $e) {
         $errorMsg = "Error processing log file {$filePath}: " . $e->getMessage();
+        $logger->error($errorMsg);
+        $verboseEcho($errorMsg);
+        return null;
+    }
+}
+
+// Build the consolidated end-of-run email body from all collected findings.
+function buildConsolidatedBody(array $findings)
+{
+    $drives = array_values(array_filter($findings, fn($f) => ($f['type'] ?? '') === 'low_disk'));
+    $s3Fail = array_values(array_filter($findings, fn($f) => ($f['type'] ?? '') === 's3_failure'));
+    $errs   = array_values(array_filter($findings, fn($f) => ($f['type'] ?? '') === 'errors'));
+
+    $totalErrorLines = array_sum(array_map(fn($f) => $f['error_count'], $errs));
+
+    $lines = [];
+    $lines[] = 'Run completed at ' . date('Y-m-d H:i:s T');
+    $lines[] = sprintf(
+        'Summary: %d drive alert(s), %d S3 upload failure(s), %d log file(s) with errors (%d error line(s) total)',
+        count($drives), count($s3Fail), count($errs), $totalErrorLines
+    );
+    $lines[] = str_repeat('=', 78);
+
+    if (!empty($drives)) {
+        $lines[] = '';
+        $lines[] = '### LOW DISK SPACE';
+        foreach ($drives as $d) {
+            $lines[] = sprintf(
+                "- %s: %.2f%% free (%s of %s)",
+                $d['path'], $d['free_percent'],
+                $d['free_human'], $d['total_human']
+            );
+        }
+    }
+
+    if (!empty($s3Fail)) {
+        $lines[] = '';
+        $lines[] = '### S3 UPLOAD FAILURES (local file preserved, NOT cleared)';
+        foreach ($s3Fail as $f) {
+            $lines[] = "- [{$f['log_name']}] {$f['file_path']}";
+            $lines[] = "    Error: {$f['error']}";
+        }
+    }
+
+    if (!empty($errs)) {
+        $lines[] = '';
+        $lines[] = '### LOGS WITH ERRORS';
+        foreach ($errs as $f) {
+            $lines[] = '';
+            $lines[] = "--- [{$f['log_name']}] {$f['file_basename']} — {$f['error_count']} error(s) ---";
+            $lines[] = 'First ' . count($f['error_sample']) . ':';
+            foreach ($f['error_sample'] as $line) {
+                $lines[] = '  ' . $line;
+            }
+            if (!empty($f['presigned_url'])) {
+                $lines[] = '';
+                $lines[] = 'Download full log (link valid for 7 days):';
+                $lines[] = '  ' . $f['presigned_url'];
+            }
+        }
+    }
+
+    return implode("\n", $lines);
+}
+
+// Send the single consolidated email if there's anything to report.
+function sendConsolidatedReport(array $findings, $emailService, $logger, $isVerbose, $serverName)
+{
+    $verboseEcho = function($message) use ($isVerbose) {
+        if ($isVerbose) {
+            echo date('Y-m-d H:i:s') . ' - ' . $message . PHP_EOL;
+        }
+    };
+
+    if (empty($findings)) {
+        $verboseEcho('No findings to report — skipping consolidated email');
+        $logger->info('No findings to report — no email sent');
+        return;
+    }
+
+    // Union of all alert_emails across all findings, deduped.
+    $recipients = [];
+    foreach ($findings as $f) {
+        foreach (($f['alert_emails'] ?? []) as $e) {
+            $recipients[] = $e;
+        }
+    }
+    $recipients = array_values(array_unique(array_filter(array_map('trim', $recipients))));
+
+    if (empty($recipients)) {
+        $verboseEcho('Findings exist but no recipients configured — skipping email');
+        $logger->warning('Findings exist but no recipients configured — no email sent');
+        return;
+    }
+
+    $drives = array_filter($findings, fn($f) => ($f['type'] ?? '') === 'low_disk');
+    $s3Fail = array_filter($findings, fn($f) => ($f['type'] ?? '') === 's3_failure');
+    $errs   = array_filter($findings, fn($f) => ($f['type'] ?? '') === 'errors');
+
+    $parts = [];
+    if (!empty($drives)) $parts[] = count($drives) . ' disk';
+    if (!empty($s3Fail)) $parts[] = count($s3Fail) . ' S3 fail';
+    if (!empty($errs))   $parts[] = count($errs) . ' error log' . (count($errs) === 1 ? '' : 's');
+    $subject = 'Server Health Report — ' . implode(', ', $parts);
+
+    $body = buildConsolidatedBody($findings);
+
+    $verboseEcho('Sending consolidated report to: ' . implode(', ', $recipients));
+    try {
+        $emailService->sendEmail($recipients, $subject, $body);
+        $logger->info('Consolidated report sent to ' . implode(', ', $recipients) . ' (' . count($findings) . ' finding(s))');
+        $verboseEcho('Consolidated report sent successfully');
+    } catch (Exception $e) {
+        $errorMsg = 'Failed to send consolidated report: ' . $e->getMessage();
         $logger->error($errorMsg);
         $verboseEcho($errorMsg);
     }
 }
 
 try {
-    verboseEcho('Starting system monitor script');
-
     // Load .env file
     verboseEcho('Loading .env file');
     $dotenv = Dotenv::createImmutable(__DIR__);
@@ -197,6 +313,7 @@ try {
     $timezone = !empty($_ENV['LOCAL_TIMEZONE']) ? $_ENV['LOCAL_TIMEZONE'] : 'UTC';
     try {
         date_default_timezone_set($timezone);
+        verboseEcho('Starting system monitor script');
         verboseEcho("Set timezone to: {$timezone}");
     } catch (Exception $e) {
         $warning = "Invalid LOCAL_TIMEZONE '{$timezone}', falling back to UTC: " . $e->getMessage();
@@ -228,18 +345,25 @@ try {
             'key'    => $_ENV['AWS_ACCESS_KEY'],
             'secret' => $_ENV['AWS_SECRET_KEY'],
         ],
+        'http' => [
+            'connect_timeout' => 10,
+            // No transfer timeout — large log files can take a while to upload
+        ],
     ]);
 
     // Initialize Email Service
     verboseEcho('Initializing Email Service');
     $emailService = new EmailService($_ENV, $isVerbose, $serverName);
 
+    // Findings accumulator — every drive/log issue lands here, then gets sent
+    // as ONE consolidated email at the end of the run.
+    $findings = [];
+
     // Process drives
     verboseEcho('Processing drives');
     foreach ($config['drives'] as $drive) {
         try {
             verboseEcho("Checking drive: {$drive['path']}");
-            // Validate drive path
             if (!is_dir($drive['path']) || strpos($drive['path'], '/dev/') === 0) {
                 throw new Exception("Invalid drive path: {$drive['path']} (must be a valid directory, not a device node)");
             }
@@ -254,36 +378,20 @@ try {
             $freePercent = ($totalSpace > 0) ? ($freeSpace / $totalSpace) * 100 : 0;
             verboseEcho(sprintf(
                 "Drive %s: %.2f%% free (%s free, %s total)",
-                $drive['path'],
-                $freePercent,
-                formatBytes($freeSpace),
-                formatBytes($totalSpace)
+                $drive['path'], $freePercent,
+                formatBytes($freeSpace), formatBytes($totalSpace)
             ));
 
             if ($freePercent < $drive['threshold']) {
-                $message = "Low disk space alert for {$drive['path']}:\n";
-                $message .= sprintf("Free space: %.2f%%\n", $freePercent);
-                $message .= sprintf(
-                    "Free: %s, Total: %s",
-                    formatBytes($freeSpace),
-                    formatBytes($totalSpace)
-                );
-
-                verboseEcho("Sending low disk space alert for {$drive['path']} to " . implode(', ', $drive['alert_emails']));
-                try {
-                    $emailService->sendEmail(
-                        $drive['alert_emails'],
-                        "Low Disk Space Alert: {$drive['path']}",
-                        $message
-                    );
-                    $logger->info("Low disk space alert sent for {$drive['path']}");
-                    verboseEcho("Alert sent successfully");
-                } catch (Exception $e) {
-                    $errorMsg = "Failed to send low disk space alert for {$drive['path']}: " . $e->getMessage();
-                    $logger->error($errorMsg);
-                    verboseEcho($errorMsg);
-                    // Continue processing other drives/logs
-                }
+                $logger->info("Low disk space on {$drive['path']}: " . sprintf('%.2f%%', $freePercent));
+                $findings[] = [
+                    'type'         => 'low_disk',
+                    'path'         => $drive['path'],
+                    'free_percent' => $freePercent,
+                    'free_human'   => formatBytes($freeSpace),
+                    'total_human'  => formatBytes($totalSpace),
+                    'alert_emails' => $drive['alert_emails'] ?? [],
+                ];
             }
         } catch (Exception $e) {
             $errorMsg = "Error processing drive {$drive['path']}: " . $e->getMessage();
@@ -296,9 +404,7 @@ try {
     verboseEcho('Processing logs');
     foreach ($config['logs'] as $log) {
         try {
-            // Check if path contains wildcard pattern
             if (strpos($log['path'], '*') !== false) {
-                // Use glob to find matching files
                 $matchedFiles = glob($log['path']);
                 if (empty($matchedFiles)) {
                     $warning = "No log files found matching pattern: {$log['path']}";
@@ -307,13 +413,13 @@ try {
                     continue;
                 }
                 verboseEcho("Found " . count($matchedFiles) . " files matching pattern: {$log['path']}");
-
-                // Process each matched file
                 foreach ($matchedFiles as $filePath) {
-                    processLogFile($log, $filePath, $s3Client, $emailService, $logger, $isVerbose, $serverSlug, $serverNameNoSpaces);
+                    $finding = processLogFile($log, $filePath, $s3Client, $logger, $isVerbose, $serverSlug, $serverNameNoSpaces);
+                    if ($finding !== null) {
+                        $findings[] = $finding;
+                    }
                 }
             } else {
-                // Single file processing
                 verboseEcho("Checking log: {$log['name']} ({$log['path']})");
                 if (!file_exists($log['path'])) {
                     $warning = "Log file not found: {$log['path']}";
@@ -321,7 +427,10 @@ try {
                     verboseEcho($warning);
                     continue;
                 }
-                processLogFile($log, $log['path'], $s3Client, $emailService, $logger, $isVerbose, $serverSlug, $serverNameNoSpaces);
+                $finding = processLogFile($log, $log['path'], $s3Client, $logger, $isVerbose, $serverSlug, $serverNameNoSpaces);
+                if ($finding !== null) {
+                    $findings[] = $finding;
+                }
             }
         } catch (Exception $e) {
             $errorMsg = "Error processing log {$log['name']}: " . $e->getMessage();
@@ -329,6 +438,9 @@ try {
             verboseEcho($errorMsg);
         }
     }
+
+    // ONE consolidated email per run — covers all drives + all log files.
+    sendConsolidatedReport($findings, $emailService, $logger, $isVerbose, $serverName);
 
     verboseEcho('System monitor script completed successfully');
 } catch (Exception $e) {

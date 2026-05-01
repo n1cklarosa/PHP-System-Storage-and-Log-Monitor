@@ -1,37 +1,75 @@
 {
   "drives": [
     {
-      "path": "/"
-      "threshold": 20,
-      "alert_emails": [
-        "nick@nicklarosa.net"
-      ]
+      "path": "/",
+      "threshold": 45,
+      "alert_emails": ["nick@sitehq.com.au"]
     }
   ],
   "logs": [
     {
-      "name": "application",
-      "path": "/var/log/app.log",
+      "name": "wordpress-debug",
+      "path": "/var/www/sitehq.com.au/wp-content/debug.log",
       "check_errors": "php",
       "error_level": "ERROR",
-      "alert_emails": [
-        "email@email.net"
-      ]
+      "clear_after_upload": true,
+      "alert_emails": ["nick@sitehq.com.au"]
     },
     {
-      "name": "system",
-      "path": "/var/log/sys.log",
-      "check_errors": "python",
+      "name": "woocommerce-fatal-errors",
+      "path": "/var/www/sitehq.com.au/wp-content/uploads/wc-logs/fatal-errors-*.log",
+      "check_errors": "woocommerce",
+      "error_level": "ERROR",
+      "clear_after_upload": false,
+      "alert_emails": ["nick@sitehq.com.au"]
+    },
+    {
+      "name": "woocommerce-logger",
+      "path": "/var/www/sitehq.com.au/wp-content/uploads/wc-logs/wc_logger-*.log",
+      "check_errors": "woocommerce",
+      "error_level": "ERROR",
+      "clear_after_upload": false,
+      "alert_emails": ["nick@sitehq.com.au"]
+    },
+    {
+      "name": "woocommerce-webhooks",
+      "path": "/var/www/sitehq.com.au/wp-content/uploads/wc-logs/webhooks-delivery-*.log",
+      "check_errors": "woocommerce",
       "error_level": "WARNING",
-      "alert_emails": [
-        "email@email.net"
-      ]
+      "clear_after_upload": false,
+      "alert_emails": ["nick@sitehq.com.au"]
     },
     {
-      "name": "access",
-      "path": "/var/log/access.log",
-      "check_errors": null,
-      "alert_emails": []
+      "name": "woocommerce-mailchimp",
+      "path": "/var/www/sitehq.com.au/wp-content/uploads/wc-logs/mailchimp_woocommerce-*.log",
+      "check_errors": "woocommerce",
+      "error_level": "WARNING",
+      "clear_after_upload": false,
+      "alert_emails": ["nick@sitehq.com.au"]
+    },
+    {
+      "name": "laravel-fcm-debug",
+      "path": "/var/www/shipping.sitehq.com.au/storage/logs/fcm_debug.log",
+      "check_errors": "laravel",
+      "error_level": "WARNING",
+      "clear_after_upload": true,
+      "alert_emails": ["nick@sitehq.com.au"]
+    },
+    {
+      "name": "laravel-fcm-error",
+      "path": "/var/www/shipping.sitehq.com.au/storage/logs/fcm_error.log",
+      "check_errors": "laravel",
+      "error_level": "ERROR",
+      "clear_after_upload": true,
+      "alert_emails": ["nick@sitehq.com.au"]
+    },
+    {
+      "name": "laravel-fcm-seq",
+      "path": "/var/www/shipping.sitehq.com.au/storage/logs/fcm_seq.log",
+      "check_errors": "laravel",
+      "error_level": "WARNING",
+      "clear_after_upload": true,
+      "alert_emails": ["nick@sitehq.com.au"]
     }
   ]
 }
