@@ -58,6 +58,10 @@
         {
           "pattern": "/^Cron reschedule event error for hook: .*could_not_set/",
           "why": "WP cron option write race (self-heals)"
+        },
+        {
+          "pattern": "/^Dear Order Count Sync: .*'status' is required/",
+          "why": "customer not on the Mailchimp list (nothing to update)"
         }
       ]
     },
@@ -118,6 +122,10 @@
         {
           "pattern": "/was permanently deleted and cannot be re-imported|is already a list member|An order with the provided ID already exists|looks fake or invalid|is in a compliance state/",
           "why": "Mailchimp contact/order sync quirks"
+        },
+        {
+          "pattern": "/process_job\\.fail :: Job \\S+ not found at \\S*mailchimp_jobs/",
+          "why": "Mailchimp job already replaced (plugin housekeeping)"
         }
       ]
     },
@@ -129,6 +137,12 @@
       "check_errors": "php",
       "alert_emails": [
         "nick@sitehq.com.au"
+      ],
+      "ignore": [
+        {
+          "pattern": "/^\\s*\\[error\\] => 1\\s*$/",
+          "why": "no with-unloader option for this quote (normal)"
+        }
       ]
     },
     {

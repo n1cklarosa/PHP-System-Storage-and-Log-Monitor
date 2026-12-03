@@ -514,8 +514,9 @@ function processDatedLog($log, array $files, $ctx, Report $report, array &$state
         $st   = $state['files'][$path] ?? ['offset' => 0, 'uploaded_size' => null];
         $size = filesize($path);
         $date = fileDate($path);
-        // A day's file is complete once its date is before today (UTC) and nothing wrote to it for 15 min.
-        $complete = ($date !== null ? $date < $todayUtc : true) && (time() - filemtime($path)) > 900;
+        // A day's file is complete once its date is before today (UTC) and nothing wrote to it for 2 min
+        // (WooCommerce starts a new file at 00:00 UTC; the cron runs at 00:00 too).
+        $complete = ($date !== null ? $date < $todayUtc : true) && (time() - filemtime($path)) > 120;
 
         if ($isBaseline) {
             $st['offset'] = $size;
