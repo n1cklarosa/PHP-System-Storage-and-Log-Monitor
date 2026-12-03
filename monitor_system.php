@@ -1,30 +1,73 @@
 <?php
-require 'vendor/autoload.php'; // Assuming Composer for dependencies
+/**
+ * Daily server check: disk space, archive logs to S3, clean them up on the
+ * server, and email ONLY when something needs a person to act.
+ *
+ *   php monitor_system.php                normal run (cron)
+ *   php monitor_system.php --verbose      same, with console output
+ *   php monitor_system.php --dry-run      read-only: no rotate/upload/delete/
+ *                                         email/state write; prints the email
+ *   php monitor_system.php --baseline     mark every existing dated log file as
+ *                                         already scanned + archived (run once
+ *                                         after installing this version, so old
+ *                                         days are not reported again)
+ *   php monitor_system.php --force-email  send the report even when clean
+ *
+ * Log modes (config.json → logs[].mode):
+ *   rotate  A single live file (debug.log, Laravel logs). Each run moves it
+ *           aside, recreates it empty with the same owner/group (and mode, or
+ *           file_mode if set), uploads the snapshot, scans it, deletes it.
+ *   dated   WooCommerce-style daily files (name contains YYYY-MM-DD). New
+ *           bytes are scanned every run (state.json keeps the offset). A file
+ *           is uploaded ONCE, when its day is over. retention_days: 0 deletes
+ *           it from the server right after that upload; N keeps it N days
+ *           (handy in WooCommerce → Status → Logs) and then deletes it.
+ */
+chdir(__DIR__);
+require __DIR__ . '/vendor/autoload.php';
+require_once __DIR__ . '/EmailService.php';
+require_once __DIR__ . '/LogScanner.php';
 
 use Dotenv\Dotenv;
 use Aws\S3\S3Client;
-use Aws\Ses\SesClient;
 use Monolog\Logger;
 use Monolog\Handler\StreamHandler;
 use Monolog\Level;
 
-// Autoload classes
-spl_autoload_register(function ($class) {
-    $file = str_replace('\\', '/', $class) . '.php';
-    if (file_exists($file)) {
-        require $file;
+$options     = getopt('', ['verbose', 'dry-run', 'baseline', 'force-email', 'no-email', 'config:', 's3-mock:', 'state:']);
+$isVerbose   = isset($options['verbose']) || isset($options['dry-run']);
+$isDryRun    = isset($options['dry-run']);
+$isBaseline  = isset($options['baseline']);
+$forceEmail  = isset($options['force-email']);
+$configPath  = $options['config'] ?? __DIR__ . '/config.json';
+$statePath   = $options['state'] ?? __DIR__ . '/logs/state.json';
+$noEmail     = isset($options['no-email']);   // tests: print the email instead of sending it
+
+/** Tests only (--s3-mock=<dir>): "uploads" are copied into a local folder. */
+class MockS3Client
+{
+    private $dir;
+    public function __construct($dir) { $this->dir = rtrim($dir, '/'); @mkdir($this->dir, 0777, true); }
+    public function putObject(array $a)
+    {
+        $dest = $this->dir . '/' . str_replace('/', '__', $a['Key']);
+        if (!copy($a['SourceFile'], $dest)) throw new Exception("mock upload failed: {$a['Key']}");
     }
-});
+    public function getCommand($name, array $a) { return $a; }
+    public function createPresignedRequest($cmd, $expires)
+    {
+        $uri = 'mock://' . $cmd['Key'];
+        return new class($uri) { private $u; public function __construct($u) { $this->u = $u; } public function getUri() { return $this->u; } };
+    }
+}
 
-// Parse command-line arguments
-$options = getopt('', ['verbose']);
-$isVerbose = isset($options['verbose']);
-
-// Initialize logger
 $logger = new Logger('system_monitor');
-$logger->pushHandler(new StreamHandler('logs/monitor.log', Level::Info));
+if ($isDryRun) {
+    $logger->pushHandler(new StreamHandler('php://stderr', Level::Warning));
+} else {
+    $logger->pushHandler(new StreamHandler(__DIR__ . '/logs/monitor.log', Level::Info));
+}
 
-// Function to output to console if verbose mode is enabled
 function verboseEcho($message)
 {
     global $isVerbose;
@@ -33,10 +76,8 @@ function verboseEcho($message)
     }
 }
 
-// Function to sluggify a string
 function sluggify($string)
 {
-    // Convert to lowercase, replace spaces and special chars with hyphens, remove multiple hyphens
     $slug = strtolower($string);
     $slug = preg_replace('/[^a-z0-9]+/', '-', $slug);
     $slug = trim($slug, '-');
@@ -44,415 +85,6 @@ function sluggify($string)
     return $slug ?: 'default-server';
 }
 
-// Function to remove spaces from a string
-function removeSpaces($string)
-{
-    return str_replace(' ', '-', $string);
-}
-
-// Function to clear a file while preserving ownership and permissions
-function clearLogFile($filePath)
-{
-    // Get current ownership and permissions
-    $stat = stat($filePath);
-    if ($stat === false) {
-        throw new Exception("Unable to get file stats for {$filePath}");
-    }
-    $owner = $stat['uid'];
-    $group = $stat['gid'];
-    $perms = $stat['mode'] & 0777; // Extract permission bits
-
-    // Clear the file using exclusive locking
-    if (file_put_contents($filePath, '', LOCK_EX) === false) {
-        throw new Exception("Failed to clear log file: {$filePath}");
-    }
-
-    // Best-effort restore of ownership/permissions — file_put_contents on an existing file
-    // preserves these automatically, so failures here are non-fatal
-    @chown($filePath, $owner);
-    @chgrp($filePath, $group);
-    @chmod($filePath, $perms);
-}
-
-// Process a single log file. Returns a finding array (or null) for the
-// consolidated end-of-run email — does not send any email itself.
-function processLogFile($log, $filePath, $s3Client, $logger, $isVerbose, $serverSlug, $serverNameNoSpaces)
-{
-    $verboseEcho = function($message) use ($isVerbose) {
-        if ($isVerbose) {
-            echo date('Y-m-d H:i:s') . ' - ' . $message . PHP_EOL;
-        }
-    };
-
-    try {
-        $verboseEcho("Processing file: {$filePath}");
-
-        $timestamp = date('Ymd_His');
-        $fileBasename = basename($filePath);
-        $s3Key = $_ENV['AWS_S3_PATH'] . "/{$serverSlug}/{$log['name']}_{$fileBasename}_{$serverNameNoSpaces}_{$timestamp}.log";
-
-        $verboseEcho("Uploading {$filePath} to S3 as {$s3Key}");
-        try {
-            $s3Client->putObject([
-                'Bucket' => $_ENV['AWS_S3_BUCKET'],
-                'Key'    => $s3Key,
-                'SourceFile' => $filePath,
-                'ACL'    => 'private',
-            ]);
-        } catch (Exception $s3Ex) {
-            $s3ErrorMsg = "S3 upload failed for {$log['name']} ({$filePath}): " . $s3Ex->getMessage();
-            $logger->error($s3ErrorMsg);
-            $verboseEcho($s3ErrorMsg);
-            // Return finding for consolidated report; preserve local file (no clear).
-            return [
-                'type'         => 's3_failure',
-                'log_name'     => $log['name'],
-                'file_path'    => $filePath,
-                'error'        => $s3Ex->getMessage(),
-                'alert_emails' => $log['alert_emails'] ?? [],
-            ];
-        }
-
-        $logger->info("Uploaded {$filePath} to S3: {$s3Key}");
-        $verboseEcho("Upload successful");
-
-        // 7-day pre-signed download link (max allowed for SigV4 with IAM keys)
-        $presignedUrl = null;
-        try {
-            $cmd = $s3Client->getCommand('GetObject', [
-                'Bucket' => $_ENV['AWS_S3_BUCKET'],
-                'Key'    => $s3Key,
-            ]);
-            $request = $s3Client->createPresignedRequest($cmd, '+7 days');
-            $presignedUrl = (string)$request->getUri();
-        } catch (Exception $e) {
-            $errorMsg = "Failed to generate presigned URL for {$s3Key}: " . $e->getMessage();
-            $logger->error($errorMsg);
-            $verboseEcho($errorMsg);
-        }
-
-        if ($isVerbose && $presignedUrl) {
-            $verboseEcho("Download link (valid for 7 days): {$presignedUrl}");
-        }
-
-        $finding = null;
-
-        if (!empty($log['check_errors'])) {
-            $errorLevel = !empty($log['error_level']) && in_array(strtoupper($log['error_level']), ['ERROR', 'WARNING'])
-                ? strtoupper($log['error_level'])
-                : 'WARNING';
-            $verboseEcho("Checking {$log['name']} for errors (language: {$log['check_errors']}, error level: {$errorLevel})");
-            $errors = checkLogForErrors($filePath, $log['check_errors'], $errorLevel);
-
-            if (!empty($errors)) {
-                $errorCount = count($errors);
-                $verboseEcho("Found {$errorCount} errors in {$log['name']} ({$fileBasename})");
-                $logger->info("Found {$errorCount} errors in {$log['name']} ({$fileBasename})");
-                $finding = [
-                    'type'          => 'errors',
-                    'log_name'      => $log['name'],
-                    'file_basename' => $fileBasename,
-                    'file_path'     => $filePath,
-                    'error_count'   => $errorCount,
-                    'error_sample'  => array_slice($errors, 0, 10),
-                    'presigned_url' => $presignedUrl,
-                    'alert_emails'  => $log['alert_emails'] ?? [],
-                ];
-            } else {
-                $verboseEcho("No errors found in {$log['name']} ({$fileBasename})");
-            }
-        }
-
-        // Clear after upload (preserves ownership/permissions via inode reuse)
-        $clearAfterUpload = isset($log['clear_after_upload']) ? $log['clear_after_upload'] : true;
-        if ($clearAfterUpload) {
-            $verboseEcho("Clearing log file: {$filePath}");
-            try {
-                clearLogFile($filePath);
-                $logger->info("Cleared log file: {$filePath}");
-                $verboseEcho("Log file cleared successfully");
-            } catch (Exception $e) {
-                $errorMsg = "Error clearing log file {$filePath}: " . $e->getMessage();
-                $logger->error($errorMsg);
-                $verboseEcho($errorMsg);
-            }
-        } else {
-            $verboseEcho("Skipping log file clear (clear_after_upload is false)");
-            $logger->info("Skipped clearing log file: {$filePath}");
-        }
-
-        return $finding;
-    } catch (Exception $e) {
-        $errorMsg = "Error processing log file {$filePath}: " . $e->getMessage();
-        $logger->error($errorMsg);
-        $verboseEcho($errorMsg);
-        return null;
-    }
-}
-
-// Build the consolidated end-of-run email body from all collected findings.
-function buildConsolidatedBody(array $findings)
-{
-    $drives = array_values(array_filter($findings, fn($f) => ($f['type'] ?? '') === 'low_disk'));
-    $s3Fail = array_values(array_filter($findings, fn($f) => ($f['type'] ?? '') === 's3_failure'));
-    $errs   = array_values(array_filter($findings, fn($f) => ($f['type'] ?? '') === 'errors'));
-
-    $totalErrorLines = array_sum(array_map(fn($f) => $f['error_count'], $errs));
-
-    $lines = [];
-    $lines[] = 'Run completed at ' . date('Y-m-d H:i:s T');
-    $lines[] = sprintf(
-        'Summary: %d drive alert(s), %d S3 upload failure(s), %d log file(s) with errors (%d error line(s) total)',
-        count($drives), count($s3Fail), count($errs), $totalErrorLines
-    );
-    $lines[] = str_repeat('=', 78);
-
-    if (!empty($drives)) {
-        $lines[] = '';
-        $lines[] = '### LOW DISK SPACE';
-        foreach ($drives as $d) {
-            $lines[] = sprintf(
-                "- %s: %.2f%% free (%s of %s)",
-                $d['path'], $d['free_percent'],
-                $d['free_human'], $d['total_human']
-            );
-        }
-    }
-
-    if (!empty($s3Fail)) {
-        $lines[] = '';
-        $lines[] = '### S3 UPLOAD FAILURES (local file preserved, NOT cleared)';
-        foreach ($s3Fail as $f) {
-            $lines[] = "- [{$f['log_name']}] {$f['file_path']}";
-            $lines[] = "    Error: {$f['error']}";
-        }
-    }
-
-    if (!empty($errs)) {
-        $lines[] = '';
-        $lines[] = '### LOGS WITH ERRORS';
-        foreach ($errs as $f) {
-            $lines[] = '';
-            $lines[] = "--- [{$f['log_name']}] {$f['file_basename']} — {$f['error_count']} error(s) ---";
-            $lines[] = 'First ' . count($f['error_sample']) . ':';
-            foreach ($f['error_sample'] as $line) {
-                $lines[] = '  ' . $line;
-            }
-            if (!empty($f['presigned_url'])) {
-                $lines[] = '';
-                $lines[] = 'Download full log (link valid for 7 days):';
-                $lines[] = '  ' . $f['presigned_url'];
-            }
-        }
-    }
-
-    return implode("\n", $lines);
-}
-
-// Send the single consolidated email if there's anything to report.
-function sendConsolidatedReport(array $findings, $emailService, $logger, $isVerbose, $serverName)
-{
-    $verboseEcho = function($message) use ($isVerbose) {
-        if ($isVerbose) {
-            echo date('Y-m-d H:i:s') . ' - ' . $message . PHP_EOL;
-        }
-    };
-
-    if (empty($findings)) {
-        $verboseEcho('No findings to report — skipping consolidated email');
-        $logger->info('No findings to report — no email sent');
-        return;
-    }
-
-    // Union of all alert_emails across all findings, deduped.
-    $recipients = [];
-    foreach ($findings as $f) {
-        foreach (($f['alert_emails'] ?? []) as $e) {
-            $recipients[] = $e;
-        }
-    }
-    $recipients = array_values(array_unique(array_filter(array_map('trim', $recipients))));
-
-    if (empty($recipients)) {
-        $verboseEcho('Findings exist but no recipients configured — skipping email');
-        $logger->warning('Findings exist but no recipients configured — no email sent');
-        return;
-    }
-
-    $drives = array_filter($findings, fn($f) => ($f['type'] ?? '') === 'low_disk');
-    $s3Fail = array_filter($findings, fn($f) => ($f['type'] ?? '') === 's3_failure');
-    $errs   = array_filter($findings, fn($f) => ($f['type'] ?? '') === 'errors');
-
-    $parts = [];
-    if (!empty($drives)) $parts[] = count($drives) . ' disk';
-    if (!empty($s3Fail)) $parts[] = count($s3Fail) . ' S3 fail';
-    if (!empty($errs))   $parts[] = count($errs) . ' error log' . (count($errs) === 1 ? '' : 's');
-    $subject = 'Server Health Report — ' . implode(', ', $parts);
-
-    $body = buildConsolidatedBody($findings);
-
-    $verboseEcho('Sending consolidated report to: ' . implode(', ', $recipients));
-    try {
-        $emailService->sendEmail($recipients, $subject, $body);
-        $logger->info('Consolidated report sent to ' . implode(', ', $recipients) . ' (' . count($findings) . ' finding(s))');
-        $verboseEcho('Consolidated report sent successfully');
-    } catch (Exception $e) {
-        $errorMsg = 'Failed to send consolidated report: ' . $e->getMessage();
-        $logger->error($errorMsg);
-        $verboseEcho($errorMsg);
-    }
-}
-
-try {
-    // Load .env file
-    verboseEcho('Loading .env file');
-    $dotenv = Dotenv::createImmutable(__DIR__);
-    $dotenv->load();
-
-    // Set timezone from LOCAL_TIMEZONE, default to UTC if invalid or missing
-    $timezone = !empty($_ENV['LOCAL_TIMEZONE']) ? $_ENV['LOCAL_TIMEZONE'] : 'UTC';
-    try {
-        date_default_timezone_set($timezone);
-        verboseEcho('Starting system monitor script');
-        verboseEcho("Set timezone to: {$timezone}");
-    } catch (Exception $e) {
-        $warning = "Invalid LOCAL_TIMEZONE '{$timezone}', falling back to UTC: " . $e->getMessage();
-        $logger->warning($warning);
-        verboseEcho($warning);
-        date_default_timezone_set('UTC');
-        $timezone = 'UTC';
-    }
-
-    // Get server name, default to 'DEFAULT SERVER' if missing or empty
-    $serverName = !empty($_ENV['SERVER_NAME']) ? $_ENV['SERVER_NAME'] : 'DEFAULT SERVER';
-    $serverSlug = sluggify($serverName);
-    $serverNameNoSpaces = removeSpaces($serverName);
-    verboseEcho("Using server name: {$serverName} (slug: {$serverSlug}, no spaces: {$serverNameNoSpaces})");
-
-    // Load configuration
-    verboseEcho('Loading config.json');
-    $config = json_decode(file_get_contents('config.json'), true);
-    if (json_last_error() !== JSON_ERROR_NONE) {
-        throw new Exception('Failed to parse config.json: ' . json_last_error_msg());
-    }
-
-    // Initialize AWS S3 client
-    verboseEcho('Initializing AWS S3 client');
-    $s3Client = new S3Client([
-        'version' => 'latest',
-        'region'  => $_ENV['AWS_REGION'],
-        'credentials' => [
-            'key'    => $_ENV['AWS_ACCESS_KEY'],
-            'secret' => $_ENV['AWS_SECRET_KEY'],
-        ],
-        'http' => [
-            'connect_timeout' => 10,
-            // No transfer timeout — large log files can take a while to upload
-        ],
-    ]);
-
-    // Initialize Email Service
-    verboseEcho('Initializing Email Service');
-    $emailService = new EmailService($_ENV, $isVerbose, $serverName);
-
-    // Findings accumulator — every drive/log issue lands here, then gets sent
-    // as ONE consolidated email at the end of the run.
-    $findings = [];
-
-    // Process drives
-    verboseEcho('Processing drives');
-    foreach ($config['drives'] as $drive) {
-        try {
-            verboseEcho("Checking drive: {$drive['path']}");
-            if (!is_dir($drive['path']) || strpos($drive['path'], '/dev/') === 0) {
-                throw new Exception("Invalid drive path: {$drive['path']} (must be a valid directory, not a device node)");
-            }
-
-            $freeSpace = disk_free_space($drive['path']);
-            $totalSpace = disk_total_space($drive['path']);
-
-            if ($freeSpace === false || $totalSpace === false) {
-                throw new Exception("Unable to get disk space for {$drive['path']}");
-            }
-
-            $freePercent = ($totalSpace > 0) ? ($freeSpace / $totalSpace) * 100 : 0;
-            verboseEcho(sprintf(
-                "Drive %s: %.2f%% free (%s free, %s total)",
-                $drive['path'], $freePercent,
-                formatBytes($freeSpace), formatBytes($totalSpace)
-            ));
-
-            if ($freePercent < $drive['threshold']) {
-                $logger->info("Low disk space on {$drive['path']}: " . sprintf('%.2f%%', $freePercent));
-                $findings[] = [
-                    'type'         => 'low_disk',
-                    'path'         => $drive['path'],
-                    'free_percent' => $freePercent,
-                    'free_human'   => formatBytes($freeSpace),
-                    'total_human'  => formatBytes($totalSpace),
-                    'alert_emails' => $drive['alert_emails'] ?? [],
-                ];
-            }
-        } catch (Exception $e) {
-            $errorMsg = "Error processing drive {$drive['path']}: " . $e->getMessage();
-            $logger->error($errorMsg);
-            verboseEcho($errorMsg);
-        }
-    }
-
-    // Process logs
-    verboseEcho('Processing logs');
-    foreach ($config['logs'] as $log) {
-        try {
-            if (strpos($log['path'], '*') !== false) {
-                $matchedFiles = glob($log['path']);
-                if (empty($matchedFiles)) {
-                    $warning = "No log files found matching pattern: {$log['path']}";
-                    $logger->warning($warning);
-                    verboseEcho($warning);
-                    continue;
-                }
-                verboseEcho("Found " . count($matchedFiles) . " files matching pattern: {$log['path']}");
-                foreach ($matchedFiles as $filePath) {
-                    $finding = processLogFile($log, $filePath, $s3Client, $logger, $isVerbose, $serverSlug, $serverNameNoSpaces);
-                    if ($finding !== null) {
-                        $findings[] = $finding;
-                    }
-                }
-            } else {
-                verboseEcho("Checking log: {$log['name']} ({$log['path']})");
-                if (!file_exists($log['path'])) {
-                    $warning = "Log file not found: {$log['path']}";
-                    $logger->warning($warning);
-                    verboseEcho($warning);
-                    continue;
-                }
-                $finding = processLogFile($log, $log['path'], $s3Client, $logger, $isVerbose, $serverSlug, $serverNameNoSpaces);
-                if ($finding !== null) {
-                    $findings[] = $finding;
-                }
-            }
-        } catch (Exception $e) {
-            $errorMsg = "Error processing log {$log['name']}: " . $e->getMessage();
-            $logger->error($errorMsg);
-            verboseEcho($errorMsg);
-        }
-    }
-
-    // ONE consolidated email per run — covers all drives + all log files.
-    sendConsolidatedReport($findings, $emailService, $logger, $isVerbose, $serverName);
-
-    verboseEcho('System monitor script completed successfully');
-} catch (Exception $e) {
-    $errorMsg = "Script failed: " . $e->getMessage();
-    $logger->error($errorMsg);
-    verboseEcho($errorMsg);
-    exit(1);
-}
-
-/**
- * Format bytes to human-readable string
- */
 function formatBytes($bytes)
 {
     $units = ['B', 'KB', 'MB', 'GB', 'TB'];
@@ -460,70 +92,746 @@ function formatBytes($bytes)
     $pow = floor(($bytes ? log($bytes) : 0) / log(1024));
     $pow = min($pow, count($units) - 1);
     $bytes /= pow(1024, $pow);
-    return round($bytes, 2) . ' ' . $units[$pow];
+    return round($bytes, 1) . ' ' . $units[$pow];
+}
+
+function fmtTime($ts, $format = 'D j M H:i')
+{
+    return $ts ? date($format, $ts) : '?';
+}
+
+// ------------------------------------------------------------------- state
+
+function loadState($path)
+{
+    if (!is_file($path)) {
+        return ['files' => []];
+    }
+    $state = json_decode((string)file_get_contents($path), true);
+    return is_array($state) && isset($state['files']) ? $state : ['files' => []];
+}
+
+function saveState($path, array $state)
+{
+    $tmp = $path . '.tmp';
+    if (file_put_contents($tmp, json_encode($state, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES)) === false || !rename($tmp, $path)) {
+        throw new Exception("Could not write state file {$path}");
+    }
+}
+
+// ------------------------------------------------------- file permissions
+
+/** Can $user write $path (a file, or a directory = can create/delete in it)? */
+function isWritableBy($path, $user)
+{
+    if (!function_exists('posix_getpwnam')) {
+        return null; // can't tell
+    }
+    $pw = posix_getpwnam($user);
+    $st = @stat($path);
+    if (!$pw || !$st) {
+        return null;
+    }
+    if ($pw['uid'] === 0) {
+        return true;
+    }
+    $mode = $st['mode'];
+    if ($st['uid'] === $pw['uid']) {
+        return (bool)($mode & 0200);
+    }
+    $groups = [$pw['gid']];
+    foreach ((array)(@file('/etc/group', FILE_IGNORE_NEW_LINES) ?: []) as $row) {
+        $parts = explode(':', $row);
+        if (count($parts) >= 4 && in_array($user, explode(',', $parts[3]), true)) {
+            $groups[] = (int)$parts[2];
+        }
+    }
+    if (in_array($st['gid'], $groups, true)) {
+        return (bool)($mode & 0020);
+    }
+    return (bool)($mode & 0002);
+}
+
+function describePerms($path)
+{
+    $st = @stat($path);
+    if (!$st) {
+        return '?';
+    }
+    $owner = function_exists('posix_getpwuid') ? (posix_getpwuid($st['uid'])['name'] ?? $st['uid']) : $st['uid'];
+    $group = function_exists('posix_getgrgid') ? (posix_getgrgid($st['gid'])['name'] ?? $st['gid']) : $st['gid'];
+    return sprintf('%04o %s:%s', $st['mode'] & 0777, $owner, $group);
+}
+
+// ------------------------------------------------------------- rotation
+
+function snapshotDir()
+{
+    $dir = __DIR__ . '/snapshots';
+    if (!is_dir($dir)) {
+        @mkdir($dir, 0750, true);
+    }
+    return $dir;
+}
+
+function snapshotPrefix($log, $filePath)
+{
+    return snapshotDir() . '/' . sluggify($log['name']) . '__' . sluggify(basename($filePath)) . '__';
+}
+
+/** Truncate in place (last-resort fallback for rotation). */
+function clearLogFile($filePath)
+{
+    if (file_put_contents($filePath, '', LOCK_EX) === false) {
+        throw new Exception("Failed to clear log file: {$filePath}");
+    }
 }
 
 /**
- * Check log file for errors based on language/pattern and error level
+ * Atomically move a live log aside and recreate it empty with the same
+ * owner/group, and the same mode unless $forceMode is given.
+ *
+ * Why a snapshot: the S3 SDK signs SourceFile's SHA256 before streaming it.
+ * WordPress appends to debug.log constantly, so uploading the live file gave
+ * XAmzContentSHA256Mismatch, it was never cleared, and grew daily (2026-05 → 09).
+ *
+ * The cron user (ubuntu) can write the log files but not wp-content/ itself, so
+ * plain rename() fails there; fall back to passwordless sudo, then copy+truncate.
  */
-function checkLogForErrors($filePath, $language, $errorLevel = 'WARNING')
+function snapshotLogFile($filePath, $snapshotPath, $forceMode = null)
 {
-    $errors = [];
-    $patterns = [
-        'php' => [
-            'ERROR' => '/ERROR:/i',
-            'WARNING' => '/(ERROR|WARNING):/i'
-        ],
-        'python' => [
-            'ERROR' => '/(Traceback|Exception|Error):/i',
-            'WARNING' => '/(Traceback|Exception|Error|Warning):/i'
-        ],
-        'javascript' => [
-            'ERROR' => '/Error:/i',
-            'WARNING' => '/(Error|Warning):/i'
-        ],
-        'nginx' => [
-            'ERROR' => '/\[error\]/i',
-            'WARNING' => '/\[error|\[warn\]/i'
-        ],
-        'apache' => [
-            'ERROR' => '/\[error\]/i',
-            'WARNING' => '/\[error|\[warn\]/i'
-        ],
-        'icecast' => [
-            'ERROR' => '/\[ERROR\]/i',
-            'WARNING' => '/\[ERROR|\[WARN\]/i'
-        ],
-        'woocommerce' => [
-            'ERROR' => '/CRITICAL/i',
-            'WARNING' => '/(CRITICAL|ERROR|WARNING)/i'
-        ],
-        'laravel' => [
-            'ERROR' => '/production\.ERROR/i',
-            'WARNING' => '/(production\.ERROR|production\.WARNING)/i'
-        ]
-    ];
-
-    // Default to generic patterns if language not specified
-    $language = strtolower($language);
-    if (!isset($patterns[$language])) {
-        $patterns[$language] = [
-            'ERROR' => '/ERROR:/i',
-            'WARNING' => '/(ERROR|WARNING):/i'
-        ];
+    $stat = stat($filePath);
+    if ($stat === false) {
+        throw new Exception("Unable to get file stats for {$filePath}");
     }
+    $uid   = $stat['uid'];
+    $gid   = $stat['gid'];
+    $perms = $forceMode !== null ? $forceMode : ($stat['mode'] & 0777);
+    $mode  = sprintf('%04o', $perms);
 
-    $pattern = $patterns[$language][$errorLevel] ?? $patterns[$language]['WARNING'];
-
-    $handle = fopen($filePath, 'r');
-    if ($handle) {
-        while (($line = fgets($handle)) !== false) {
-            if (preg_match($pattern, $line)) {
-                $errors[] = trim($line);
+    if (@rename($filePath, $snapshotPath)) {
+        if (file_put_contents($filePath, '') === false) {
+            throw new Exception("Renamed {$filePath} but could not recreate it");
+        }
+        $chmodOk = @chmod($filePath, $perms);
+        $owned   = @chown($filePath, $uid) && @chgrp($filePath, $gid);
+        if (!$owned || !$chmodOk) {
+            $cmd = 'sudo -n chown ' . (int)$uid . ':' . (int)$gid . ' ' . escapeshellarg($filePath)
+                 . ' && sudo -n chmod ' . $mode . ' ' . escapeshellarg($filePath) . ' 2>&1';
+            exec($cmd, $out, $rc);
+            if ($rc !== 0) {
+                throw new Exception("Recreated {$filePath} but could not restore owner {$uid}:{$gid} / mode {$mode}: " . implode(' ', $out));
             }
         }
-        fclose($handle);
+        return 'rename';
     }
 
-    return $errors;
+    $cmd = 'sudo -n mv ' . escapeshellarg($filePath) . ' ' . escapeshellarg($snapshotPath) . ' 2>&1';
+    exec($cmd, $out, $rc);
+    if ($rc === 0) {
+        $cmd = 'sudo -n install -m ' . $mode . ' -o ' . (int)$uid . ' -g ' . (int)$gid
+             . ' /dev/null ' . escapeshellarg($filePath) . ' 2>&1';
+        exec($cmd, $out2, $rc2);
+        if ($rc2 !== 0) {
+            throw new Exception("Moved {$filePath} to {$snapshotPath} but could not recreate it: " . implode(' ', $out2));
+        }
+        // the snapshot is root-owned after sudo mv; make it readable/removable by us
+        exec('sudo -n chown ' . (int)posix_getuid() . ' ' . escapeshellarg($snapshotPath) . ' 2>&1');
+        return 'sudo-mv';
+    }
+
+    if (!copy($filePath, $snapshotPath)) {
+        throw new Exception("Could not snapshot {$filePath} (rename, sudo mv and copy all failed)");
+    }
+    clearLogFile($filePath);
+    if ($forceMode !== null) {
+        @chmod($filePath, $forceMode) || exec('sudo -n chmod ' . $mode . ' ' . escapeshellarg($filePath));
+    }
+    return 'copy-truncate';
+}
+
+/** Delete a file we own the right to delete; fall back to sudo. */
+function deleteFile($path)
+{
+    if (@unlink($path)) {
+        return true;
+    }
+    exec('sudo -n rm -f ' . escapeshellarg($path) . ' 2>&1', $out, $rc);
+    return $rc === 0 && !file_exists($path);
+}
+
+// ------------------------------------------------------------------- S3
+
+function uploadFileToS3($s3Client, $localPath, $s3Key)
+{
+    $s3Client->putObject([
+        'Bucket'     => $_ENV['AWS_S3_BUCKET'],
+        'Key'        => $s3Key,
+        'SourceFile' => $localPath,
+        'ACL'        => 'private',
+    ]);
+    return $s3Key;
+}
+
+function presign($s3Client, $s3Key)
+{
+    $cmd = $s3Client->getCommand('GetObject', ['Bucket' => $_ENV['AWS_S3_BUCKET'], 'Key' => $s3Key]);
+    return (string)$s3Client->createPresignedRequest($cmd, '+7 days')->getUri();
+}
+
+// ------------------------------------------------------------ the run
+
+/**
+ * Collects everything the email needs. Each array is a list of plain records.
+ */
+class Report
+{
+    public $disk = [];        // low disk
+    public $problems = [];    // the monitor itself could not do its job
+    public $errors = [];      // log name => ['scan' => LogScanner result, 'files' => [...]]
+    public $archived = [];    // uploads this run (for the links section)
+    public $housekeeping = []; // deletions etc. (informational)
+    public $recipients = [];
+
+    public function problem($logCfg, $message)
+    {
+        $this->problems[] = ['log' => $logCfg['name'] ?? 'monitor', 'message' => $message];
+        $this->addRecipients($logCfg['alert_emails'] ?? []);
+    }
+
+    public function addRecipients(array $emails)
+    {
+        foreach ($emails as $e) {
+            if (trim($e) !== '') {
+                $this->recipients[trim($e)] = true;
+            }
+        }
+    }
+
+    public function addScan($logCfg, array $scan, $fileLabel)
+    {
+        $name = $logCfg['name'];
+        if (!isset($this->errors[$name])) {
+            $this->errors[$name] = ['scan' => $scan, 'files' => [$fileLabel]];
+        } else {
+            $this->errors[$name]['scan'] = LogScanner::merge($this->errors[$name]['scan'], $scan);
+            $this->errors[$name]['files'][] = $fileLabel;
+        }
+        if (!empty($scan['real'])) {
+            $this->addRecipients($logCfg['alert_emails'] ?? []);
+        }
+    }
+
+    public function realErrorTypes()
+    {
+        $n = 0;
+        foreach ($this->errors as $e) {
+            $n += count($e['scan']['real']);
+        }
+        return $n;
+    }
+
+    public function needsAttention()
+    {
+        return !empty($this->disk) || !empty($this->problems) || $this->realErrorTypes() > 0;
+    }
+}
+
+function makeScanner($log, array $globalIgnore)
+{
+    if (empty($log['check_errors'])) {
+        return null;
+    }
+    return new LogScanner($log['check_errors'], array_merge($log['ignore'] ?? [], $globalIgnore));
+}
+
+function s3KeyFor($log, $fileBasename, $timestamp, $serverSlug, $serverNameNoSpaces)
+{
+    return $_ENV['AWS_S3_PATH'] . "/{$serverSlug}/{$log['name']}_{$fileBasename}_{$serverNameNoSpaces}_{$timestamp}.log";
+}
+
+function checkWritable($log, $path, Report $report)
+{
+    $user = $log['writable_by'] ?? 'www-data';
+    if (!$user) {
+        return;
+    }
+    $ok = isWritableBy($path, $user);
+    if ($ok === false) {
+        $what = is_dir($path) ? 'folder' : 'log file';
+        $report->problem($log, "{$path} is not writable by {$user} (" . describePerms($path) . ") — the app cannot write to this {$what}, so nothing is being logged there.");
+    }
+}
+
+/** mode: rotate — single live file. */
+function processRotateLog($log, $filePath, $ctx, Report $report)
+{
+    [$s3Client, $logger, $serverSlug, $serverNameNoSpaces, $isDryRun, $globalIgnore] = $ctx;
+    $scanner  = makeScanner($log, $globalIgnore);
+    $basename = basename($filePath);
+    $prefix   = snapshotPrefix($log, $filePath);
+    $forceMode = isset($log['file_mode']) ? octdec($log['file_mode']) : null;
+
+    // 0. Retry snapshots a previous run could not upload.
+    foreach (glob($prefix . '*.shipping') ?: [] as $pending) {
+        $ts  = substr(basename($pending), strlen(basename($prefix)), -strlen('.shipping'));
+        $key = s3KeyFor($log, $basename, $ts, $serverSlug, $serverNameNoSpaces);
+        if ($isDryRun) {
+            verboseEcho("[dry-run] would retry pending snapshot {$pending}");
+            continue;
+        }
+        try {
+            uploadFileToS3($s3Client, $pending, $key);
+            $logger->info("Uploaded pending snapshot {$pending} to S3: {$key}");
+            $report->archived[] = ['log' => $log['name'], 'file' => basename($pending), 'size' => filesize($pending), 'url' => presign($s3Client, $key)];
+            if ($scanner) {
+                $report->addScan($log, $scanner->scan((string)file_get_contents($pending)), basename($pending));
+            }
+            deleteFile($pending);
+        } catch (Exception $e) {
+            $logger->error("S3 upload failed for pending snapshot {$pending}: " . $e->getMessage());
+            $report->problem($log, "S3 upload failed again for {$pending} (kept on the server for the next run): " . $e->getMessage());
+        }
+    }
+
+    // Nothing logged since last run: nothing to archive, just check the app can still write it.
+    if (filesize($filePath) === 0) {
+        verboseEcho("{$filePath} is empty — nothing to archive");
+        if ($forceMode !== null && (fileperms($filePath) & 0777) !== $forceMode && !$isDryRun) {
+            @chmod($filePath, $forceMode) || exec('sudo -n chmod ' . sprintf('%04o', $forceMode) . ' ' . escapeshellarg($filePath));
+            clearstatcache(true, $filePath);
+        }
+        checkWritable($log, $filePath, $report);
+        return;
+    }
+
+    if ($isDryRun) {
+        verboseEcho("[dry-run] would rotate + upload {$filePath} (" . formatBytes(filesize($filePath)) . ')');
+        if ($scanner) {
+            $report->addScan($log, $scanner->scan((string)file_get_contents($filePath)), $basename);
+        }
+        checkWritable($log, $filePath, $report);
+        return;
+    }
+
+    // 1. Rotate.
+    $timestamp = date('Ymd_His');
+    $snapshot  = $prefix . $timestamp . '.shipping';
+    try {
+        $how = snapshotLogFile($filePath, $snapshot, $forceMode);
+        $logger->info("Rotated {$filePath} to {$snapshot} ({$how})");
+        verboseEcho("Rotated {$filePath} ({$how})");
+        if ($how === 'copy-truncate') {
+            $report->housekeeping[] = "{$log['name']}: could not move {$basename} (rename and sudo both failed), used copy + truncate instead — a few lines may be lost.";
+        }
+    } catch (Exception $e) {
+        $logger->error("Rotation failed for {$filePath}: " . $e->getMessage());
+        $report->problem($log, "Could not rotate {$filePath} — it was NOT archived or cleared and will keep growing: " . $e->getMessage());
+        if (is_file($snapshot) && !is_file($filePath)) {
+            $report->problem($log, "{$filePath} is missing after a failed rotation; the old content is in {$snapshot}.");
+        }
+        return;
+    }
+    checkWritable($log, $filePath, $report);
+
+    // 2. Upload the snapshot.
+    $key  = s3KeyFor($log, $basename, $timestamp, $serverSlug, $serverNameNoSpaces);
+    $size = filesize($snapshot);
+    try {
+        uploadFileToS3($s3Client, $snapshot, $key);
+        $logger->info("Uploaded {$snapshot} to S3: {$key}");
+        $url = null;
+        try { $url = presign($s3Client, $key); } catch (Exception $e) { $logger->error('Presign failed: ' . $e->getMessage()); }
+        $report->archived[] = ['log' => $log['name'], 'file' => $basename, 'size' => $size, 'url' => $url];
+    } catch (Exception $e) {
+        $logger->error("S3 upload failed for {$snapshot}: " . $e->getMessage());
+        $report->problem($log, "S3 upload failed for {$basename} — snapshot kept at {$snapshot}, will retry next run: " . $e->getMessage());
+        if ($scanner) {
+            $report->addScan($log, $scanner->scan((string)file_get_contents($snapshot)), $basename);
+        }
+        return;
+    }
+
+    // 3. Scan, then remove the uploaded snapshot.
+    if ($scanner) {
+        $report->addScan($log, $scanner->scan((string)file_get_contents($snapshot)), $basename);
+    }
+    if (!deleteFile($snapshot)) {
+        $report->problem($log, "Uploaded but could not delete snapshot {$snapshot} — disk will fill up over time.");
+    }
+}
+
+/** Date in a WooCommerce log name: fatal-errors-2026-11-05-<hash>.log */
+function fileDate($path)
+{
+    return preg_match('/-(\d{4}-\d\d-\d\d)-[0-9a-f]+\.log$/', basename($path), $m) ? $m[1] : null;
+}
+
+/** Read new content since $offset; for line logs stop at the last full line. */
+function readNewContent($path, $offset, $wholeEntriesOnly)
+{
+    $size = filesize($path);
+    if ($size < $offset) {
+        $offset = 0; // truncated/replaced
+    }
+    if ($size === $offset) {
+        return ['', $offset];
+    }
+    $h = fopen($path, 'r');
+    if (!$h) {
+        throw new Exception("Cannot read {$path} (" . describePerms($path) . ')');
+    }
+    fseek($h, $offset);
+    $chunk = stream_get_contents($h, $size - $offset);
+    fclose($h);
+    if (!$wholeEntriesOnly) {
+        $cut = strrpos($chunk, "\n");
+        if ($cut === false) {
+            return ['', $offset];
+        }
+        $chunk = substr($chunk, 0, $cut + 1);
+    }
+    return [$chunk, $offset + strlen($chunk)];
+}
+
+/** mode: dated — WooCommerce daily files matched by a glob. */
+function processDatedLog($log, array $files, $ctx, Report $report, array &$state, $isBaseline)
+{
+    [$s3Client, $logger, $serverSlug, $serverNameNoSpaces, $isDryRun, $globalIgnore] = $ctx;
+    $scanner   = makeScanner($log, $globalIgnore);
+    $retention = (int)($log['retention_days'] ?? 0);
+    $todayUtc  = gmdate('Y-m-d');
+    $deleted   = 0;
+    $dirChecked = [];
+
+    foreach ($files as $path) {
+        $dir = dirname($path);
+        if (!isset($dirChecked[$dir])) {
+            checkWritable($log, $dir, $report);
+            $dirChecked[$dir] = true;
+        }
+
+        $st   = $state['files'][$path] ?? ['offset' => 0, 'uploaded_size' => null];
+        $size = filesize($path);
+        $date = fileDate($path);
+        // A day's file is complete once its date is before today (UTC) and nothing wrote to it for 15 min.
+        $complete = ($date !== null ? $date < $todayUtc : true) && (time() - filemtime($path)) > 900;
+
+        if ($isBaseline) {
+            $st['offset'] = $size;
+            if ($complete) {
+                $st['uploaded_size'] = $size;
+            }
+            $state['files'][$path] = $st;
+            continue;
+        }
+
+        // 1. Scan only what was appended since the last run.
+        if ($scanner) {
+            try {
+                [$chunk, $newOffset] = readNewContent($path, (int)$st['offset'], $scanner->isWebhookLog());
+                if ($chunk !== '') {
+                    $report->addScan($log, $scanner->scan($chunk), basename($path));
+                }
+                $st['offset'] = $newOffset;
+            } catch (Exception $e) {
+                $report->problem($log, $e->getMessage());
+            }
+        } else {
+            $st['offset'] = $size;
+        }
+
+        // 2. Archive a finished day once (again if it somehow changed).
+        if ($complete && $st['uploaded_size'] !== $size) {
+            $key = s3KeyFor($log, basename($path), date('Ymd_His'), $serverSlug, $serverNameNoSpaces);
+            if ($isDryRun) {
+                verboseEcho("[dry-run] would upload " . basename($path) . ' (' . formatBytes($size) . ')');
+            } else {
+                try {
+                    uploadFileToS3($s3Client, $path, $key);
+                    $logger->info("Uploaded {$path} to S3: {$key}");
+                    $st['uploaded_size'] = $size;
+                    $url = null;
+                    try { $url = presign($s3Client, $key); } catch (Exception $e) { $logger->error('Presign failed: ' . $e->getMessage()); }
+                    $report->archived[] = ['log' => $log['name'], 'file' => basename($path), 'size' => $size, 'url' => $url];
+                } catch (Exception $e) {
+                    $logger->error("S3 upload failed for {$path}: " . $e->getMessage());
+                    $report->problem($log, "S3 upload failed for " . basename($path) . " (left on the server, will retry): " . $e->getMessage());
+                }
+            }
+        }
+
+        // 3. Delete from the server once archived and past retention.
+        $archived = $st['uploaded_size'] !== null && $st['uploaded_size'] === $size;
+        $expired  = $retention === 0
+            ? $complete
+            : ($date !== null && $date < gmdate('Y-m-d', strtotime("-{$retention} days")));
+        if ($archived && $expired) {
+            if ($isDryRun) {
+                verboseEcho("[dry-run] would delete " . basename($path));
+                $deleted++;
+            } elseif (deleteFile($path)) {
+                $logger->info("Deleted archived log {$path}");
+                unset($state['files'][$path]);
+                $deleted++;
+                continue;
+            } else {
+                $report->problem($log, "Could not delete archived log {$path} (" . describePerms($path) . ') — check permissions.');
+            }
+        }
+        $state['files'][$path] = $st;
+    }
+
+    if ($deleted) {
+        $keep = $retention === 0 ? 'archived to S3, removed from the server' : "older than {$retention} days, removed from the server";
+        $report->housekeeping[] = "{$log['name']}: {$deleted} file(s) {$keep}" . ($isDryRun ? ' [dry-run: would]' : '') . '.';
+    }
+}
+
+// --------------------------------------------------------------- email
+
+function buildEmail(Report $report, $config)
+{
+    $L = [];
+    $L[] = 'Daily log check — ' . date('D j M Y, H:i T');
+    $L[] = '';
+
+    // Headline
+    $head = [];
+    if ($report->disk)     $head[] = count($report->disk) . ' disk space alert(s)';
+    if ($report->problems) $head[] = count($report->problems) . ' monitor problem(s) (archiving, cleanup or permissions)';
+    foreach ($report->errors as $name => $e) {
+        if ($e['scan']['real']) {
+            $occ = array_sum(array_column($e['scan']['real'], 'count'));
+            $head[] = "{$name}: " . count($e['scan']['real']) . " issue(s), {$occ} occurrence(s)";
+        }
+    }
+    if ($head) {
+        $L[] = 'NEEDS ATTENTION';
+        foreach ($head as $h) $L[] = "  - {$h}";
+    } else {
+        $L[] = 'Nothing needs attention.';
+    }
+
+    if ($report->disk) {
+        $L[] = '';
+        $L[] = '== LOW DISK SPACE';
+        foreach ($report->disk as $d) {
+            $L[] = sprintf('  %s: %.1f%% free (%s of %s) — alert below %s%%', $d['path'], $d['free_percent'], $d['free_human'], $d['total_human'], $d['threshold']);
+        }
+    }
+
+    if ($report->problems) {
+        $L[] = '';
+        $L[] = '== MONITOR PROBLEMS';
+        foreach ($report->problems as $p) {
+            $L[] = "  [{$p['log']}] {$p['message']}";
+        }
+    }
+
+    $max = (int)($config['email']['max_issues_per_log'] ?? 15);
+    foreach ($report->errors as $name => $e) {
+        $scan = $e['scan'];
+        if (!$scan['real']) continue;
+        $L[] = '';
+        $L[] = "== {$name} — " . count($scan['real']) . ' issue(s)'
+             . ($scan['ignored'] ? " · {$scan['ignored']} routine entr" . ($scan['ignored'] === 1 ? 'y' : 'ies') . ' ignored' : '')
+             . ($scan['ok'] ? " · {$scan['ok']} OK" : '');
+        $i = 0;
+        foreach ($scan['real'] as $g) {
+            if (++$i > $max) {
+                $L[] = '  … and ' . (count($scan['real']) - $max) . ' more issue type(s) — see the archived file.';
+                break;
+            }
+            $L[] = '';
+            $L[] = sprintf('  %d) x%d  %s', $i, $g['count'], wordwrap($g['example'], 110, "\n         ", true));
+            if ($g['refs']) {
+                arsort($g['refs']);
+                $refs = [];
+                foreach (array_slice($g['refs'], 0, 12, true) as $ref => $n) {
+                    $refs[] = $n > 1 ? "{$ref} (x{$n})" : $ref;
+                }
+                $more = count($g['refs']) > 12 ? ' +' . (count($g['refs']) - 12) . ' more' : '';
+                $L[] = '         Order' . (count($g['refs']) === 1 ? '' : 's') . ': ' . implode(', ', $refs) . $more;
+            }
+            if ($g['first']) {
+                $L[] = '         ' . ($g['first'] === $g['last'] ? fmtTime($g['first']) : fmtTime($g['first']) . ' → ' . fmtTime($g['last']));
+            }
+        }
+    }
+
+    if ($report->archived) {
+        $L[] = '';
+        $L[] = '== ARCHIVED TO S3 THIS RUN (links valid 7 days)';
+        foreach ($report->archived as $a) {
+            $L[] = "  {$a['log']} · {$a['file']} · " . formatBytes($a['size']);
+            if ($a['url']) $L[] = "    {$a['url']}";
+        }
+    }
+
+    $quiet = [];
+    foreach ($report->errors as $name => $e) {
+        if ($e['scan']['ignored']) {
+            $top = [];
+            foreach (array_slice($e['scan']['ignored_by'], 0, 4, true) as $why => $n) $top[] = "{$why} {$n}";
+            $quiet[] = "  {$name}: {$e['scan']['ignored']} ignored (" . implode('; ', $top) . ')';
+        }
+    }
+    if ($report->housekeeping || $quiet) {
+        $L[] = '';
+        $L[] = '== HOUSEKEEPING (no action needed)';
+        foreach ($report->housekeeping as $h) $L[] = "  {$h}";
+        foreach ($quiet as $q) $L[] = $q;
+    }
+
+    return implode("\n", $L);
+}
+
+function buildSubject(Report $report)
+{
+    $parts = [];
+    if ($report->disk) $parts[] = 'LOW DISK';
+    if ($report->problems) $parts[] = count($report->problems) . ' monitor problem' . (count($report->problems) === 1 ? '' : 's');
+    $types = $report->realErrorTypes();
+    if ($types) $parts[] = "{$types} log issue" . ($types === 1 ? '' : 's');
+    return $parts ? 'Logs need attention: ' . implode(', ', $parts) : 'Daily log check: all clear';
+}
+
+// ---------------------------------------------------------------- main
+
+$report = new Report();
+try {
+    $dotenv = Dotenv::createImmutable(__DIR__);
+    $dotenv->load();
+
+    $timezone = !empty($_ENV['LOCAL_TIMEZONE']) ? $_ENV['LOCAL_TIMEZONE'] : 'UTC';
+    if (!@date_default_timezone_set($timezone)) {
+        $logger->warning("Invalid LOCAL_TIMEZONE '{$timezone}', using UTC");
+        date_default_timezone_set('UTC');
+    }
+
+    $serverName         = !empty($_ENV['SERVER_NAME']) ? $_ENV['SERVER_NAME'] : 'DEFAULT SERVER';
+    $serverSlug         = sluggify($serverName);
+    $serverNameNoSpaces = str_replace(' ', '-', $serverName);
+
+    $config = json_decode((string)file_get_contents($configPath), true);
+    if (!is_array($config)) {
+        throw new Exception("Failed to parse {$configPath}: " . json_last_error_msg());
+    }
+    $globalIgnore = $config['ignore'] ?? [];
+    $report->addRecipients($config['email']['always_to'] ?? []);
+
+    $s3Client = isset($options['s3-mock']) ? new MockS3Client($options['s3-mock']) : new S3Client([
+        'version'     => 'latest',
+        'region'      => $_ENV['AWS_REGION'],
+        'credentials' => ['key' => $_ENV['AWS_ACCESS_KEY'], 'secret' => $_ENV['AWS_SECRET_KEY']],
+        'http'        => ['connect_timeout' => 10],
+    ]);
+    $state = loadState($statePath);
+    $ctx   = [$s3Client, $logger, $serverSlug, $serverNameNoSpaces, $isDryRun, $globalIgnore];
+
+    // Disk
+    foreach ($config['drives'] ?? [] as $drive) {
+        $free  = @disk_free_space($drive['path']);
+        $total = @disk_total_space($drive['path']);
+        if ($free === false || $total === false || !$total) {
+            $report->problem(['name' => 'disk', 'alert_emails' => $drive['alert_emails'] ?? []], "Could not read disk space for {$drive['path']}");
+            continue;
+        }
+        $pct = $free / $total * 100;
+        verboseEcho(sprintf('Drive %s: %.1f%% free', $drive['path'], $pct));
+        if ($pct < $drive['threshold']) {
+            $report->disk[] = ['path' => $drive['path'], 'free_percent' => $pct, 'free_human' => formatBytes($free), 'total_human' => formatBytes($total), 'threshold' => $drive['threshold']];
+            $report->addRecipients($drive['alert_emails'] ?? []);
+        }
+    }
+
+    // Logs
+    foreach ($config['logs'] as $log) {
+        try {
+            $mode = $log['mode'] ?? ((isset($log['clear_after_upload']) && !$log['clear_after_upload']) ? 'dated' : 'rotate');
+            $isGlob = strpbrk($log['path'], '*?[') !== false;
+            $files = $isGlob ? (glob($log['path']) ?: []) : (file_exists($log['path']) ? [$log['path']] : []);
+            verboseEcho("Log {$log['name']} ({$mode}): " . count($files) . ' file(s)');
+
+            if (!$files) {
+                if ($isGlob) {
+                    $logger->info("No files match {$log['path']} (normal when nothing was logged)");
+                } else {
+                    $report->problem($log, "Log file not found: {$log['path']} — logging may be switched off or the file was deleted.");
+                }
+                continue;
+            }
+
+            if ($mode === 'dated') {
+                processDatedLog($log, $files, $ctx, $report, $state, $isBaseline);
+            } elseif (!$isBaseline) {
+                foreach ($files as $f) {
+                    processRotateLog($log, $f, $ctx, $report);
+                }
+            }
+        } catch (Exception $e) {
+            $logger->error("Error processing log {$log['name']}: " . $e->getMessage());
+            $report->problem($log, 'Monitor error: ' . $e->getMessage());
+        }
+    }
+
+    // Forget files that no longer exist (WooCommerce's own 30-day cleanup, our deletions).
+    foreach (array_keys($state['files']) as $path) {
+        if (!file_exists($path)) {
+            unset($state['files'][$path]);
+        }
+    }
+
+    if ($isBaseline) {
+        if (!$isDryRun) saveState($statePath, $state);
+        echo 'Baseline written: ' . count($state['files']) . " dated file(s) marked as scanned/archived.\n";
+        exit(0);
+    }
+
+    $body    = buildEmail($report, $config);
+    $subject = buildSubject($report);
+    $send    = $report->needsAttention() || $forceEmail || !empty($config['email']['send_when_clean']);
+
+    if ($isDryRun) {
+        echo "\n===== " . ($send ? 'WOULD SEND' : 'WOULD NOT SEND (nothing needs attention)') . " =====\nSubject: [{$serverName}] {$subject}\n\n{$body}\n";
+        exit(0);
+    }
+
+    saveState($statePath, $state);
+
+    if (!$send) {
+        $logger->info('Nothing needs attention — no email sent. ' . count($report->archived) . ' file(s) archived.');
+        verboseEcho('Nothing needs attention — no email sent');
+        exit(0);
+    }
+
+    $recipients = array_keys($report->recipients);
+    if ($noEmail) {
+        echo "\n===== WOULD SEND to " . implode(', ', $recipients) . " =====\nSubject: [{$serverName}] {$subject}\n\n{$body}\n";
+        exit(0);
+    }
+    if (!$recipients) {
+        $logger->warning('Report has findings but no recipients are configured');
+        exit(0);
+    }
+    $emailService = new EmailService($_ENV, $isVerbose, $serverName);
+    $emailService->sendEmail($recipients, $subject, $body);
+    $logger->info("Report sent to " . implode(', ', $recipients) . " ({$subject})");
+} catch (Throwable $e) {
+    $logger->error('Script failed: ' . $e->getMessage());
+    verboseEcho('Script failed: ' . $e->getMessage());
+    // Tell someone the monitor itself broke — otherwise silence looks like "all clear".
+    if (!$isDryRun && !$noEmail && !empty($_ENV['EMAIL_PROVIDER'])) {
+        try {
+            $to = array_keys($report->recipients) ?: (array)($config['email']['always_to'] ?? []);
+            if (!$to && !empty($config['logs'][0]['alert_emails'])) $to = $config['logs'][0]['alert_emails'];
+            if ($to) {
+                (new EmailService($_ENV, $isVerbose, $_ENV['SERVER_NAME'] ?? 'server'))
+                    ->sendEmail($to, 'Log monitor FAILED', "The daily log monitor crashed:\n\n" . $e->getMessage() . "\n\n" . $e->getTraceAsString());
+            }
+        } catch (Throwable $ignored) {
+        }
+    }
+    exit(1);
 }

@@ -72,6 +72,8 @@ class EmailService
             $this->mailer->Password = $this->config['SMTP_PASSWORD'];
             $this->mailer->SMTPSecure = $this->config['SMTP_SECURE'];
             $this->mailer->Port = $this->config['SMTP_PORT'];
+            // Without this PHPMailer sends ISO-8859-1 and "—" arrives as "â€”"
+            $this->mailer->CharSet = PHPMailer::CHARSET_UTF8;
             $this->verboseEcho('SMTP setup complete');
         } catch (Exception $e) {
             $errorMsg = "Failed to initialize SMTP: " . $e->getMessage();
@@ -150,7 +152,7 @@ class EmailService
         $boundary = uniqid('np');
         $rawMessage = "From: {$this->config['EMAIL_FROM']}\r\n";
         $rawMessage .= "To: " . implode(',', $recipients) . "\r\n";
-        $rawMessage .= "Subject: {$subject}\r\n";
+        $rawMessage .= "Subject: =?UTF-8?B?" . base64_encode($subject) . "?=\r\n";
         $rawMessage .= "MIME-Version: 1.0\r\n";
         $rawMessage .= "Content-Type: multipart/mixed; boundary=\"{$boundary}\"\r\n";
         $rawMessage .= "\r\n--{$boundary}\r\n";

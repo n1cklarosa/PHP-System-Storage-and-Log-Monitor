@@ -259,3 +259,15 @@ When setting up on a new server:
 - Consider adding script user to web server group: `sudo usermod -aG www-data scriptuser`
 - Set log directory permissions: `chmod 775 logs/`
 - Test file access: `sudo -u scriptuser cat /var/log/nginx/error.log`
+
+## Current behaviour (rewritten 2026-12-02)
+
+The notes above describe the original script. Since 2026-12-02:
+
+- **Email only when something needs action**: low disk, a monitor problem (rotation/upload/delete failed, a log file the app can't write), or a log error that is not on an ignore list. A clean run sends nothing (`email.send_when_clean` / `--force-email` to override). When an email goes out it lists the S3 links for every file archived that run.
+- **Errors are grouped** (`LogScanner.php`): numbers, GUIDs, emails and trailing JSON dumps are normalised, so 800 copies of one webhook failure become one line with a count and the order numbers.
+- **Ignore rules** live in `config.json` (`ignore` global + per-log `ignore`, each `{pattern, why}`). Ignored entries are only counted under HOUSEKEEPING. Add a rule there rather than loosening a pattern in code.
+- **Log modes**: `rotate` (single live file: snapshot → recreate empty with same owner/group, or `file_mode` → upload → scan → delete snapshot) and `dated` (WooCommerce daily files: new bytes scanned each run via `logs/state.json` offsets; each finished day uploaded **once**; `retention_days: 0` deletes after upload, `N` keeps N days for the WC Status → Logs UI).
+- **Webhook log** (`check_errors: woocommerce-webhooks`) is parsed per delivery. Every delivery is logged at INFO, so the response code and body decide what's an error.
+- Flags: `--dry-run` (read-only, prints the email), `--baseline` (mark existing dated files as scanned/archived, run once after install), `--no-email`, `--s3-mock=<dir>` (tests).
+- Cron on prod: `0 0 * * 1-5` as `ubuntu` from `/home/ubuntu/server_status/` (00:00 UTC = 11:00 Sydney). `ubuntu` is in `www-data` and has passwordless sudo, which rotation and deletes fall back to.

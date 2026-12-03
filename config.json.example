@@ -1,75 +1,168 @@
 {
+  "email": {
+    "send_when_clean": false,
+    "max_issues_per_log": 15,
+    "always_to": [
+      "nick@sitehq.com.au"
+    ]
+  },
   "drives": [
     {
       "path": "/",
       "threshold": 45,
-      "alert_emails": ["nick@sitehq.com.au"]
+      "alert_emails": [
+        "nick@sitehq.com.au"
+      ]
+    }
+  ],
+  "ignore": [
+    {
+      "pattern": "/^PHP (Deprecated|Notice|Strict Standards):/",
+      "why": "PHP deprecation/notice"
+    },
+    {
+      "pattern": "/Creation of dynamic property .* is deprecated/",
+      "why": "PHP deprecation/notice"
     }
   ],
   "logs": [
     {
       "name": "wordpress-debug",
       "path": "/var/www/sitehq.com.au/wp-content/debug.log",
+      "mode": "rotate",
       "check_errors": "php",
-      "error_level": "ERROR",
-      "clear_after_upload": true,
-      "alert_emails": ["nick@sitehq.com.au"]
+      "alert_emails": [
+        "nick@sitehq.com.au"
+      ],
+      "ignore": [
+        {
+          "pattern": "/\\[SHQ_CART_ERRORS\\]/",
+          "why": "customer cart/stock notices"
+        },
+        {
+          "pattern": "/location-error|To Location is invalid|Locations could not be validated/",
+          "why": "customer entered a bad suburb/postcode"
+        },
+        {
+          "pattern": "/phar:\\/\\/\\/usr\\/local\\/bin\\/wp\\//",
+          "why": "WP-CLI internals"
+        },
+        {
+          "pattern": "/^(Route response|Adding consignment ID to webhook payload|Failed to add consignment ID to webhook payload):/",
+          "why": "fcm-integration info dumps"
+        },
+        {
+          "pattern": "/in compliance state due to unsubscribe|is already a list member/",
+          "why": "Mailchimp contact sync quirks"
+        },
+        {
+          "pattern": "/^Cron reschedule event error for hook: .*could_not_set/",
+          "why": "WP cron option write race (self-heals)"
+        }
+      ]
     },
     {
       "name": "woocommerce-fatal-errors",
       "path": "/var/www/sitehq.com.au/wp-content/uploads/wc-logs/fatal-errors-*.log",
+      "mode": "dated",
+      "retention_days": 7,
       "check_errors": "woocommerce",
-      "error_level": "ERROR",
-      "clear_after_upload": false,
-      "alert_emails": ["nick@sitehq.com.au"]
+      "alert_emails": [
+        "nick@sitehq.com.au"
+      ]
     },
     {
       "name": "woocommerce-logger",
       "path": "/var/www/sitehq.com.au/wp-content/uploads/wc-logs/wc_logger-*.log",
+      "mode": "dated",
+      "retention_days": 0,
       "check_errors": "woocommerce",
-      "error_level": "ERROR",
-      "clear_after_upload": false,
-      "alert_emails": ["nick@sitehq.com.au"]
+      "alert_emails": [
+        "nick@sitehq.com.au"
+      ]
     },
     {
       "name": "woocommerce-webhooks",
-      "path": "/var/www/sitehq.com.au/wp-content/uploads/wc-logs/webhooks-delivery-*.log",
-      "check_errors": "woocommerce",
-      "error_level": "WARNING",
-      "clear_after_upload": false,
-      "alert_emails": ["nick@sitehq.com.au"]
+      "path": "/var/www/sitehq.com.au/wp-content/uploads/wc-logs/webhooks-delivery*.log",
+      "mode": "dated",
+      "retention_days": 7,
+      "check_errors": "woocommerce-webhooks",
+      "alert_emails": [
+        "nick@sitehq.com.au"
+      ],
+      "ignore": [
+        {
+          "pattern": "/HTTP 2\\d\\d \\S+: Order \\d+ has already been processed, skipping processing\\./",
+          "why": "order already synced to Cin7"
+        },
+        {
+          "pattern": "/HTTP 2\\d\\d \\S+: Invalid order state\\.$/",
+          "why": "order status not ready to sync (normal)"
+        }
+      ]
     },
     {
       "name": "woocommerce-mailchimp",
       "path": "/var/www/sitehq.com.au/wp-content/uploads/wc-logs/mailchimp_woocommerce-*.log",
+      "mode": "dated",
+      "retention_days": 0,
       "check_errors": "woocommerce",
-      "error_level": "WARNING",
-      "clear_after_upload": false,
-      "alert_emails": ["nick@sitehq.com.au"]
+      "alert_emails": [
+        "nick@sitehq.com.au"
+      ],
+      "ignore": [
+        {
+          "pattern": "/Too Many Requests|simultaneous connections/",
+          "why": "Mailchimp rate limit (plugin retries)"
+        },
+        {
+          "pattern": "/was permanently deleted and cannot be re-imported|is already a list member|An order with the provided ID already exists|looks fake or invalid|is in a compliance state/",
+          "why": "Mailchimp contact/order sync quirks"
+        }
+      ]
     },
     {
-      "name": "laravel-fcm-debug",
-      "path": "/var/www/shipping.sitehq.com.au/storage/logs/fcm_debug.log",
-      "check_errors": "laravel",
-      "error_level": "WARNING",
-      "clear_after_upload": true,
-      "alert_emails": ["nick@sitehq.com.au"]
+      "name": "fcm-integration-plugin",
+      "path": "/var/www/sitehq.com.au/wp-content/plugins/fcm-integration/log.txt",
+      "mode": "rotate",
+      "file_mode": "0660",
+      "check_errors": "php",
+      "alert_emails": [
+        "nick@sitehq.com.au"
+      ]
     },
     {
       "name": "laravel-fcm-error",
       "path": "/var/www/shipping.sitehq.com.au/storage/logs/fcm_error.log",
+      "mode": "rotate",
       "check_errors": "laravel",
-      "error_level": "ERROR",
-      "clear_after_upload": true,
-      "alert_emails": ["nick@sitehq.com.au"]
+      "alert_emails": [
+        "nick@sitehq.com.au"
+      ],
+      "ignore": [
+        {
+          "pattern": "/To Location is invalid/",
+          "why": "customer entered a bad suburb/postcode"
+        }
+      ]
+    },
+    {
+      "name": "laravel-fcm-debug",
+      "path": "/var/www/shipping.sitehq.com.au/storage/logs/fcm_debug.log",
+      "mode": "rotate",
+      "check_errors": false,
+      "alert_emails": [
+        "nick@sitehq.com.au"
+      ]
     },
     {
       "name": "laravel-fcm-seq",
       "path": "/var/www/shipping.sitehq.com.au/storage/logs/fcm_seq.log",
-      "check_errors": "laravel",
-      "error_level": "WARNING",
-      "clear_after_upload": true,
-      "alert_emails": ["nick@sitehq.com.au"]
+      "mode": "rotate",
+      "check_errors": false,
+      "alert_emails": [
+        "nick@sitehq.com.au"
+      ]
     }
   ]
 }
