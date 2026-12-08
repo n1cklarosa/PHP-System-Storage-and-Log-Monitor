@@ -142,6 +142,10 @@
         {
           "pattern": "/^\\s*\\[error\\] => 1\\s*$/",
           "why": "no with-unloader option for this quote (normal)"
+        },
+        {
+          "pattern": "/\\[error\\] => Unable to find a vehicle for this delivery address/",
+          "why": "no Machship carrier route/price for the address (carrier coverage, not a code fault)"
         }
       ]
     },
