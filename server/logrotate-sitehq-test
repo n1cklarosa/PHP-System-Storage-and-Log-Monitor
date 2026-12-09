@@ -1,0 +1,26 @@
+# /etc/logrotate.d/sitehq — logs on the test box that nothing else rotates.
+# Test has no log monitor, so WordPress's debug.log is rotated here too.
+
+/var/www/test.sitehq.com.au/wp-content/debug.log {
+	su wp-user www-data
+	weekly
+	maxsize 200M
+	rotate 4
+	missingok
+	notifempty
+	compress
+	delaycompress
+	copytruncate
+}
+
+/var/log/catalogue-sync.log /var/log/dear-order-sync.log /var/log/stock-alerts.log /var/log/clearance-sync.log /var/log/dear-product-families.log {
+	su wp-user www-data
+	weekly
+	maxsize 50M
+	rotate 4
+	missingok
+	notifempty
+	compress
+	delaycompress
+	create 0660 wp-user www-data
+}

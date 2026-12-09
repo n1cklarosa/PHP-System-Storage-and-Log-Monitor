@@ -1,0 +1,46 @@
+# /etc/logrotate.d/sitehq — logs on the prod web box that nothing else rotates.
+# The log monitor (monitor_system.php) already empties debug.log, the
+# fcm-integration log and the Laravel fcm_*.log files after uploading them
+# to S3, and nginx/php-fpm main logs have their own logrotate files.
+
+# PHP-FPM slow log (request_slowlog_timeout = 5). Distro config only covers php8.3-fpm.log.
+/var/log/php8.3-fpm-slow.log {
+	su root adm
+	weekly
+	maxsize 100M
+	rotate 4
+	missingok
+	notifempty
+	compress
+	delaycompress
+	postrotate
+		if [ -x /usr/lib/php/php8.3-fpm-reopenlogs ]; then
+			/usr/lib/php/php8.3-fpm-reopenlogs;
+		fi
+	endscript
+}
+
+# wp-user cron jobs (each run reopens the file with >>, so create is safe).
+/var/log/catalogue-sync.log /var/log/dear-order-sync.log /var/log/stock-alerts.log /var/log/clearance-sync.log {
+	su wp-user www-data
+	monthly
+	maxsize 20M
+	rotate 6
+	missingok
+	notifempty
+	compress
+	delaycompress
+	create 0660 wp-user www-data
+}
+
+# The log monitor's own output.
+/home/ubuntu/system_monitor.log /home/ubuntu/server_status/logs/*.log {
+	su ubuntu ubuntu
+	monthly
+	rotate 6
+	missingok
+	notifempty
+	compress
+	delaycompress
+	create 0664 ubuntu ubuntu
+}
