@@ -66,6 +66,11 @@
         {
           "pattern": "/^SHQ gRPC: GetStock failed .* status 8 \\(You have reached \\d+ calls per \\d+ seconds API limit/",
           "why": "Cin7's 60 calls/min account limit hit briefly; the page used stored stock instead"
+        },
+        {
+          "pattern": "/^SHQ gRPC: GetStock failed .* status 4 \\(Deadline Exceeded\\)/",
+          "why": "a stock lookup timed out once; the page used stored stock instead (emailed when more than 5 in a day)",
+          "max": 5
         }
       ]
     },

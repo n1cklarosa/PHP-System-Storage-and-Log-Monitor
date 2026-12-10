@@ -66,6 +66,7 @@ class LogScanner
         } else {
             $this->scanLines($content, $result);
         }
+        $this->releaseOverMax($result);
         uasort($result['real'], fn($a, $b) => $b['count'] <=> $a['count']);
         arsort($result['ignored_by']);
         return $result;
@@ -113,9 +114,7 @@ class LogScanner
                 continue;
             }
             $result['entries']++;
-            if (($why = $this->ignoredBy($message)) !== null) {
-                $result['ignored']++;
-                $result['ignored_by'][$why] = ($result['ignored_by'][$why] ?? 0) + 1;
+            if ($this->ignoreHit($result, $message, $ts, null)) {
                 continue;
             }
             $this->addReal($result, self::normalise($message), $message, $ts, null);
@@ -160,9 +159,7 @@ class LogScanner
             $orderId = $orderId ?: (preg_match('/Order (\d+)/', $msg, $om2) ? $om2[1] : null);
             $label = ($code === '' ? 'no HTTP response' : "HTTP {$code}") . " {$topic}: {$msg}";
 
-            if (($why = $this->ignoredBy($label)) !== null) {
-                $result['ignored']++;
-                $result['ignored_by'][$why] = ($result['ignored_by'][$why] ?? 0) + 1;
+            if ($this->ignoreHit($result, $label, $ts, $orderId ?: null)) {
                 continue;
             }
             $this->addReal($result, self::normalise($label), $label, $ts, $orderId ?: null);
@@ -171,14 +168,46 @@ class LogScanner
 
     // ---------------------------------------------------------------- helpers
 
-    private function ignoredBy($message)
+    /**
+     * Count a line against the first ignore rule it matches. Returns false when no rule matches.
+     * A rule with "max" also keeps the line, so releaseOverMax() can report the lot if the
+     * rule matched more than "max" times in this scan (one blip is noise, a run of them is not).
+     */
+    private function ignoreHit(array &$result, $message, $ts, $ref)
     {
-        foreach ($this->ignore as $rule) {
-            if (preg_match($rule['pattern'], $message)) {
-                return $rule['why'];
+        foreach ($this->ignore as $i => $rule) {
+            if (!preg_match($rule['pattern'], $message)) {
+                continue;
+            }
+            $result['ignored']++;
+            $result['ignored_by'][$rule['why']] = ($result['ignored_by'][$rule['why']] ?? 0) + 1;
+            if (isset($rule['max'])) {
+                $result['_held'][$i][] = [$message, $ts, $ref];
+            }
+            return true;
+        }
+        return false;
+    }
+
+    /** Move every line of a capped rule back to "real" when the rule matched more than its max. */
+    private function releaseOverMax(array &$result)
+    {
+        foreach ($result['_held'] ?? [] as $i => $held) {
+            $rule = $this->ignore[$i];
+            $n = count($held);
+            if ($n <= (int)$rule['max']) {
+                continue;
+            }
+            $result['ignored'] -= $n;
+            $result['ignored_by'][$rule['why']] -= $n;
+            if ($result['ignored_by'][$rule['why']] <= 0) {
+                unset($result['ignored_by'][$rule['why']]);
+            }
+            foreach ($held as [$message, $ts, $ref]) {
+                $this->addReal($result, self::normalise($message), $message, $ts, $ref);
             }
         }
-        return null;
+        unset($result['_held']);
     }
 
     private function addReal(array &$result, $key, $example, $ts, $ref)
